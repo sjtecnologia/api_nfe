@@ -72,6 +72,168 @@
         </div>
     </div>
 
+    <div class="card mb-4" id="cardReceberNotas">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <h5 class="mb-0"><i class="fas fa-file-invoice-dollar me-2"></i>Receber de Notas</h5>
+            <button type="button" class="btn btn-sm btn-outline-light" id="btnRecarregarNotas">
+                <i class="fas fa-sync-alt me-1"></i>Atualizar
+            </button>
+        </div>
+        <div class="card-body">
+            <p class="text-muted small mb-3">
+                Notas autorizadas que ainda não tiveram recebimento lançado. Ao receber,
+                é criada uma <strong>RECEITA</strong> no fluxo de caixa.
+            </p>
+            <div class="alert alert-warning py-2 px-3 mb-3 d-flex justify-content-between align-items-center"
+                 id="avisoCategorias" style="display:none!important">
+                <span><i class="fas fa-info-circle me-1"></i>
+                    Suas categorias de receita ainda são poucas. Cadastre o conjunto padrão
+                    para poder lançar serviços e despesas.</span>
+                <button type="button" class="btn btn-sm btn-outline-dark ms-3" id="btnCriarCategorias">
+                    Criar categorias padrão
+                </button>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-sm table-hover mb-0">
+                    <thead>
+                        <tr>
+                            <th>Data</th>
+                            <th>Tipo</th>
+                            <th>Número</th>
+                            <th>Participante</th>
+                            <th class="text-end">Valor</th>
+                            <th class="text-center">Ação</th>
+                        </tr>
+                    </thead>
+                    <tbody id="tbodyNotasReceber">
+                        <tr><td colspan="7" class="text-center text-muted py-3">Carregando...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal fade" id="modalReceberNota" tabindex="-1" aria-labelledby="modalReceberNotaTitulo" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <form id="formReceberNota">
+                    <div class="modal-header">
+                        <h5 class="modal-title" id="modalReceberNotaTitulo">Receber nota</h5>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>
+                    </div>
+                    <div class="modal-body">
+                        <div class="alert alert-secondary py-2 px-3 mb-3">
+                            <div class="d-flex justify-content-between">
+                                <span id="recNotaIdent">—</span>
+                                <strong id="recNotaValor">—</strong>
+                            </div>
+                        </div>
+                        <div class="row g-3">
+                            <div class="col-md-6">
+                                <label class="form-label">Data do recebimento</label>
+                                <input type="date" class="form-control" name="data_recebimento" id="recData">
+                            </div>
+                            <div class="col-md-6">
+                                <label class="form-label">Forma de pagamento</label>
+                                <input type="text" class="form-control" name="forma_pagamento"
+                                       id="recForma" placeholder="PIX, Boleto, Cartão..." maxlength="60">
+                            </div>
+                            <div class="col-md-6">
+                                <label class="form-label">Categoria</label>
+                                <select class="form-select" name="categoria" id="recCategoria" required></select>
+                            </div>
+                            <div class="col-md-6">
+                                <label class="form-label">Valor recebido</label>
+                                <input type="number" class="form-control" name="valor" id="recValor"
+                                       min="0.01" step="0.01" required>
+                            </div>
+                            <div class="col-12">
+                                <label class="form-label">Descrição</label>
+                                <input type="text" class="form-control" name="descricao" id="recDescricao"
+                                       maxlength="200">
+                                <div class="form-text">Deixe em branco para usar o padrão da nota.</div>
+                            </div>
+                            <div class="col-12">
+                                <label class="form-label">Observação</label>
+                                <input type="text" class="form-control" name="observacao" id="recObservacao"
+                                       maxlength="200">
+                            </div>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancelar</button>
+                        <button type="submit" class="btn btn-success" id="btnConfirmarReceber">
+                            <i class="fas fa-check me-1"></i>Lançar recebimento
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal fade" id="modalEditarLancamento" tabindex="-1" aria-labelledby="modalEditarLancamentoTitulo" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <form id="formEditarLancamento">
+                    <div class="modal-header">
+                        <h5 class="modal-title" id="modalEditarLancamentoTitulo">Editar lançamento</h5>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>
+                    </div>
+                    <div class="modal-body">
+                        <div class="row g-3">
+                            <div class="col-md-6">
+                                <label class="form-label">Tipo</label>
+                                <select class="form-select" name="tipo_lancamento" id="editTipo">
+                                    <option value="RECEITA">Receita</option>
+                                    <option value="DESPESA">Despesa</option>
+                                </select>
+                            </div>
+                            <div class="col-md-6">
+                                <label class="form-label">Data</label>
+                                <input type="date" class="form-control" name="data_lancamento" id="editData">
+                            </div>
+                            <div class="col-md-6">
+                                <label class="form-label">Valor</label>
+                                <input type="number" class="form-control" name="valor" id="editValor"
+                                       min="0.01" step="0.01" required>
+                            </div>
+                            <div class="col-md-6">
+                                <label class="form-label">Forma de pagamento</label>
+                                <input type="text" class="form-control" name="forma_pagamento"
+                                       id="editForma" maxlength="60" placeholder="PIX, Boleto, Cartão...">
+                            </div>
+                            <div class="col-12">
+                                <label class="form-label">Categoria</label>
+                                <input type="text" class="form-control" name="categoria" id="editCategoria"
+                                       maxlength="100" required>
+                            </div>
+                            <div class="col-12">
+                                <label class="form-label">Descrição</label>
+                                <input type="text" class="form-control" name="descricao" id="editDescricao"
+                                       maxlength="200" required>
+                            </div>
+                            <div class="col-12">
+                                <label class="form-label">Observação</label>
+                                <input type="text" class="form-control" name="observacao" id="editObservacao"
+                                       maxlength="200">
+                                <div class="form-text" id="editNotaAviso"></div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-outline-danger me-auto" id="btnExcluirLancamento">
+                            <i class="fas fa-trash me-1"></i>Excluir
+                        </button>
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancelar</button>
+                        <button type="submit" class="btn btn-primary" id="btnSalvarLancamento">
+                            <i class="fas fa-save me-1"></i>Salvar
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
     <div class="card mb-4">
         <div class="card-header"><h5 class="mb-0">Novo Lançamento</h5></div>
         <div class="card-body">
@@ -133,10 +295,11 @@
                         <th>Descrição</th>
                         <th>Valor</th>
                         <th>Saldo Acumulado</th>
+                        <th class="text-center">Ações</th>
                     </tr>
                 </thead>
                 <tbody id="tbodyLancamentos">
-                    <tr><td colspan="6" class="text-center text-muted py-3">Carregando...</td></tr>
+                    <tr><td colspan="7" class="text-center text-muted py-3">Carregando...</td></tr>
                 </tbody>
             </table>
         </div>
@@ -261,7 +424,7 @@
         const rows = json.data || [];
         const tbody = document.getElementById('tbodyLancamentos');
         if (!rows.length) {
-            tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted py-3">Nenhum lançamento encontrado</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted py-3">Nenhum lançamento encontrado</td></tr>';
             return;
         }
 
@@ -273,6 +436,16 @@
                 <td>${r.descricao || '-'}</td>
                 <td>${money(r.valor)}</td>
                 <td>${money(r.saldo_acumulado)}</td>
+                <td class="text-center text-nowrap">
+                    <button class="btn btn-sm btn-outline-primary btn-editar-lancamento"
+                            data-id="${r.lancamento_id}" title="Editar lançamento">
+                        <i class="fas fa-pen"></i>
+                    </button>
+                    <button class="btn btn-sm btn-outline-danger btn-excluir-lancamento"
+                            data-id="${r.lancamento_id}" title="Excluir lançamento">
+                        <i class="fas fa-trash"></i>
+                    </button>
+                </td>
             </tr>
         `).join('');
     }
@@ -416,6 +589,343 @@
             alert(err.message || 'Falha ao salvar lançamento');
         }
     });
+
+
+
+    // ── Receber de Notas + edição de lançamentos ────────────────────────
+    // Os modais usam os endpoints /admin/api/caixa/*. A tela não depende de
+    // biblioteca nova: usa o Bootstrap que o layout já carrega.
+
+    const CATEGORIA_POR_TIPO = {
+        'NFS-e': 'Prestação de serviços',
+        'NF-e': 'Venda de produtos',
+        'NFC-e': 'Venda de produtos',
+    };
+
+    function modalInstancia(id) {
+        const el = document.getElementById(id);
+        if (!el) return null;
+        if (window.bootstrap && window.bootstrap.Modal) {
+            return window.bootstrap.Modal.getOrCreateInstance(el);
+        }
+        // fallback se o Bootstrap JS não estiver disponível
+        return {
+            show() { el.style.display = 'block'; el.classList.add('show'); el.removeAttribute('aria-hidden'); },
+            hide() { el.style.display = 'none'; el.classList.remove('show'); el.setAttribute('aria-hidden', 'true'); },
+        };
+    }
+
+    async function carregarCategoriasReceita() {
+        try {
+            const res = await fetch(`/admin/api/fluxo-caixa/categorias?tipo_lancamento=RECEITA&_ts=${Date.now()}`,
+                {cache: 'no-store'});
+            const json = await res.json();
+            return (json.success && json.data) ? json.data.map(c => c.nome) : [];
+        } catch (_) {
+            return [];
+        }
+    }
+
+    async function carregarNotasReceber() {
+        const tbody = document.getElementById('tbodyNotasReceber');
+        if (!tbody) return;
+        tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted py-3">Carregando...</td></tr>';
+        try {
+            const res = await fetch(`/admin/api/caixa/notas-a-receber?_ts=${Date.now()}`, {cache: 'no-store'});
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || 'Erro ao carregar notas');
+            }
+            const pendentes = (json.notas || []).filter(n => !n.ja_recebida);
+            if (!pendentes.length) {
+                tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted py-3">' +
+                    'Nenhuma nota autorizada pendente de recebimento.</td></tr>';
+                return;
+            }
+            tbody.innerHTML = pendentes.map(n => `
+                <tr>
+                    <td>${formatDateBr(n.data)}</td>
+                    <td><span class="badge bg-secondary">${n.tipo}</span></td>
+                    <td>${n.numero ?? n.id}</td>
+                    <td>${n.participante || '-'}</td>
+                    <td class="text-end">${money(n.valor)}</td>
+                    <td class="text-center">
+                        <button class="btn btn-sm btn-success btn-receber-nota"
+                                data-tipo="${n.tipo}" data-id="${n.id}" data-valor="${n.valor}"
+                                data-numero="${n.numero ?? n.id}" data-participante="${n.participante || ''}">
+                            <i class="fas fa-check me-1"></i>Receber
+                        </button>
+                    </td>
+                </tr>`).join('');
+        } catch (err) {
+            tbody.innerHTML = '<tr><td colspan="6" class="text-center text-danger py-3">' +
+                (err.message || 'Falha ao carregar notas') + '</td></tr>';
+        }
+    }
+
+    // ── modal de receber
+    async function abrirReceberNota(btn) {
+        const tipo = btn.dataset.tipo;
+        const id = Number(btn.dataset.id);
+        const valor = Number(btn.dataset.valor);
+        const numero = btn.dataset.numero;
+        const participante = btn.dataset.participante || '';
+
+        const form = document.getElementById('formReceberNota');
+        form.dataset.tipo = tipo;
+        form.dataset.notaId = String(id);
+
+        document.getElementById('recNotaIdent').textContent =
+            `${tipo} #${numero}${participante ? ' — ' + participante : ''}`;
+        document.getElementById('recNotaValor').textContent = money(valor);
+
+        document.getElementById('recData').value = dataHojeISO();
+        document.getElementById('recForma').value = '';
+        document.getElementById('recObservacao').value = '';
+        document.getElementById('recValor').value = valor.toFixed(2);
+        document.getElementById('recDescricao').value =
+            `Recebimento ${tipo} #${numero}${participante ? ' — ' + participante : ''}`;
+
+        const sel = document.getElementById('recCategoria');
+        const cats = await carregarCategoriasReceita();
+        const sugerida = CATEGORIA_POR_TIPO[tipo] || '';
+        if (cats.length) {
+            sel.innerHTML = cats.map(c => `<option value="${c}">${c}</option>`).join('');
+            if (cats.includes(sugerida)) sel.value = sugerida;
+        } else {
+            sel.innerHTML = `<option value="${sugerida}">${sugerida}</option>`;
+        }
+
+        modalInstancia('modalReceberNota').show();
+    }
+
+    document.getElementById('formReceberNota')?.addEventListener('submit', async function (ev) {
+        ev.preventDefault();
+        const btn = document.getElementById('btnConfirmarReceber');
+        const tipo = this.dataset.tipo;
+        const notaId = Number(this.dataset.notaId);
+        const textoOriginal = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Lançando...';
+        try {
+            const payload = {
+                nota_tipo: tipo,
+                nota_id: notaId,
+                data_recebimento: document.getElementById('recData').value || null,
+                forma_pagamento: document.getElementById('recForma').value || null,
+                categoria: document.getElementById('recCategoria').value || null,
+                valor: document.getElementById('recValor').value || null,
+                descricao: document.getElementById('recDescricao').value || null,
+                observacao: document.getElementById('recObservacao').value || null,
+            };
+            const res = await fetch('/admin/api/caixa/receber-nota', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
+                body: JSON.stringify(payload),
+            });
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || 'Erro ao receber a nota');
+            }
+            modalInstancia('modalReceberNota').hide();
+            await Promise.allSettled([
+                carregarNotasReceber(), carregarResumo(), carregarLancamentos(),
+            ]);
+        } catch (err) {
+            alert(err.message || 'Falha ao receber a nota');
+        } finally {
+            btn.disabled = false;
+            btn.innerHTML = textoOriginal;
+        }
+    });
+
+    // ── modal de edição de lançamento
+    let lancamentoEmEdicao = null;
+
+    async function abrirEditarLancamento(id) {
+        try {
+            const res = await fetch(`/admin/api/caixa/lancamento/${id}?_ts=${Date.now()}`, {cache: 'no-store'});
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || 'Erro ao abrir o lançamento');
+            }
+            const d = json.data;
+            lancamentoEmEdicao = d.lancamento_id;
+
+            document.getElementById('editTipo').value = d.tipo_lancamento || 'RECEITA';
+            document.getElementById('editData').value = (d.data_lancamento || '').slice(0, 10);
+            document.getElementById('editValor').value = Number(d.valor || 0).toFixed(2);
+            document.getElementById('editForma').value = d.forma_pagamento || '';
+            document.getElementById('editCategoria').value = d.categoria || '';
+            document.getElementById('editDescricao').value = d.descricao || '';
+
+            // a observação vai sem o marcador: ele é controlado pelo servidor
+            let obs = d.observacao || '';
+            const m = obs.match(/\[(NFS-e|NF-e|NFC-e)#[0-9]+\]/);
+            if (m) obs = obs.replace(m[0], '').trim();
+            obs = obs.replace(/\|\s*chave\s+[0-9A-Z]+/i, '').trim();
+            document.getElementById('editObservacao').value = obs;
+
+            const aviso = document.getElementById('editNotaAviso');
+            if (d.nota_vinculada) {
+                aviso.textContent = `Vinculado a ${d.nota_vinculada.tipo} #${d.nota_vinculada.id}. ` +
+                    'O vínculo é preservado ao salvar.';
+            } else {
+                aviso.textContent = '';
+            }
+
+            modalInstancia('modalEditarLancamento').show();
+        } catch (err) {
+            alert(err.message || 'Falha ao abrir o lançamento');
+        }
+    }
+
+    document.getElementById('formEditarLancamento')?.addEventListener('submit', async function (ev) {
+        ev.preventDefault();
+        if (!lancamentoEmEdicao) return;
+        const btn = document.getElementById('btnSalvarLancamento');
+        const textoOriginal = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Salvando...';
+        try {
+            const payload = {
+                tipo_lancamento: document.getElementById('editTipo').value,
+                data_lancamento: document.getElementById('editData').value || null,
+                valor: document.getElementById('editValor').value || null,
+                forma_pagamento: document.getElementById('editForma').value || null,
+                categoria: document.getElementById('editCategoria').value || null,
+                descricao: document.getElementById('editDescricao').value || null,
+                observacao: document.getElementById('editObservacao').value || '',
+            };
+            const res = await fetch(`/admin/api/caixa/lancamento/${lancamentoEmEdicao}`, {
+                method: 'PUT',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
+                body: JSON.stringify(payload),
+            });
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || 'Erro ao salvar o lançamento');
+            }
+            modalInstancia('modalEditarLancamento').hide();
+            await Promise.allSettled([
+                carregarResumo(), carregarLancamentos(), carregarNotasReceber(),
+            ]);
+        } catch (err) {
+            alert(err.message || 'Falha ao salvar o lançamento');
+        } finally {
+            btn.disabled = false;
+            btn.innerHTML = textoOriginal;
+        }
+    });
+
+    document.getElementById('btnExcluirLancamento')?.addEventListener('click', async function () {
+        if (!lancamentoEmEdicao) return;
+        if (!confirm('Excluir este lançamento? Se ele veio de uma nota, a nota volta a ficar pendente.')) return;
+        try {
+            const res = await fetch(`/admin/api/caixa/lancamento/${lancamentoEmEdicao}`, {
+                method: 'DELETE',
+                headers: {'X-CSRFToken': csrfToken},
+            });
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || 'Erro ao excluir o lançamento');
+            }
+            modalInstancia('modalEditarLancamento').hide();
+            await Promise.allSettled([
+                carregarResumo(), carregarLancamentos(), carregarNotasReceber(),
+            ]);
+        } catch (err) {
+            alert(err.message || 'Falha ao excluir o lançamento');
+        }
+    });
+
+    // ── delegação de cliques (a tabela é redesenhada a cada atualização)
+    document.addEventListener('click', function (ev) {
+        const btn = ev.target.closest('.btn-receber-nota');
+        if (btn) {
+            ev.preventDefault();
+            abrirReceberNota(btn);
+            return;
+        }
+        const edit = ev.target.closest('.btn-editar-lancamento');
+        if (edit) {
+            ev.preventDefault();
+            abrirEditarLancamento(Number(edit.dataset.id));
+            return;
+        }
+        const del = ev.target.closest('.btn-excluir-lancamento');
+        if (del) {
+            ev.preventDefault();
+            excluirLancamento(Number(del.dataset.id));
+        }
+    });
+
+    async function excluirLancamento(id) {
+        if (!confirm('Excluir este lançamento? Se ele veio de uma nota, a nota volta a ficar pendente de recebimento.')) return;
+        try {
+            const res = await fetch(`/admin/api/caixa/lancamento/${id}`, {
+                method: 'DELETE',
+                headers: {'X-CSRFToken': csrfToken},
+            });
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || 'Erro ao excluir o lançamento');
+            }
+            await Promise.allSettled([
+                carregarResumo(), carregarLancamentos(), carregarNotasReceber(),
+            ]);
+        } catch (err) {
+            alert(err.message || 'Falha ao excluir o lançamento');
+        }
+    }
+
+    document.getElementById('btnRecarregarNotas')
+        ?.addEventListener('click', carregarNotasReceber);
+
+    // ── categorias padrão ───────────────────────────────────────────────
+    async function verificarCategorias() {
+        const cats = await carregarCategoriasReceita();
+        const aviso = document.getElementById('avisoCategorias');
+        // com menos de 3 categorias de receita a operação fica travada
+        if (aviso && cats.length < 3) {
+            aviso.style.setProperty('display', 'flex', 'important');
+        } else if (aviso) {
+            aviso.style.setProperty('display', 'none', 'important');
+        }
+    }
+
+    document.getElementById('btnCriarCategorias')?.addEventListener('click', async function () {
+        const btn = this;
+        const texto = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Criando...';
+        try {
+            const res = await fetch('/admin/api/caixa/categorias-padrao', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
+                body: '{}',
+            });
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || 'Erro ao criar categorias');
+            }
+            const n = json.total_criadas || 0;
+            alert(n > 0
+                ? `${n} categoria(s) criada(s). Recarregue a página para ver o novo lançamento.`
+                : 'As categorias padrão já existiam.');
+            await Promise.allSettled([verificarCategorias(), carregarCategoriasComFallbackTipo()]);
+        } catch (err) {
+            alert(err.message || 'Falha ao criar categorias');
+        } finally {
+            btn.disabled = false;
+            btn.innerHTML = texto;
+        }
+    });
+
+    verificarCategorias();
+    carregarNotasReceber();
+
+    initEnterNavigationForm();
 
     initEnterNavigationForm();
     aplicarDataPadrao();

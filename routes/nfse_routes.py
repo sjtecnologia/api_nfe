@@ -16,6 +16,12 @@ import traceback
 from database.connection import get_db
 from database.models import Cliente
 from services.nfse_service import NFSeService, criar_nfse_de_formulario
+# --- NFS-e Nacional (Sefin) ---------------------------------------
+from services.nfse_nacional_adapter import (
+    NfseNacionalServiceAdapter,
+    provedor_configurado,
+)
+# ------------------------------------------------------------------
 from models.nfse_model import (
     NFSeNacional, CODIGOS_SERVICO_LC116, CODIGOS_MUNICIPIO_SP, ALIQUOTAS_ISS_SJRP,
     DEFAULT_CODIGO_NBS, normalizar_codigo_nbs
@@ -177,6 +183,31 @@ def _montar_resumo_falha_envio_nfse(resposta: dict, ambiente: str) -> str:
     if diagnostico:
         return f"{mensagem} Diagnóstico: {' | '.join(diagnostico)}"
     return mensagem
+
+
+def _numero_nfse_da_chave(chave):
+    """
+    Extrai o numero da NFS-e (nNFSe) de uma chave de acesso de 50 digitos.
+
+    Composicao da chave (Manual do Emissor Nacional):
+      cMun(7) + ambGer(1) + tipoInsc(1) + inscFed(14) + nNFSe(13)
+      + anoMesEmi(4) + codNum(9) + DV(1)
+    """
+    if not chave:
+        return None
+    digitos = re.sub(r"\D", "", str(chave))
+    if len(digitos) != 50:
+        return None
+    numero = digitos[23:36]
+    return numero.lstrip("0") or "0"
+
+
+def _numero_nfse_do_xml(xml):
+    """Le <nNFSe> do CompNfse devolvido pelo provedor."""
+    if not xml:
+        return None
+    m = re.search(r"<nNFSe>\s*(\d+)\s*</nNFSe>", str(xml))
+    return (m.group(1).lstrip("0") or "0") if m else None
 
 
 def _coletar_dados_prestador_nfse(form, prestador_data):
@@ -458,28 +489,58 @@ def emitir():
             flash("Dados do prestador não encontrados", "danger")
             return redirect(url_for('nfse.emitir_form'))
         
+        # Tomador: o form traz `tomador_id` (select) e campos hidden com nome e
+        # documento. O hidden é preenchido por JavaScript; se não veio, buscamos
+        # em destinatarios_nfe. Isso precisa acontecer ANTES de montar a DPS.
+        tomador_id_resolvido = None
+        _dest_tomador = None
+        try:
+            _tid = request.form.get('tomador_id')
+            if _tid not in (None, '', '0'):
+                tomador_id_resolvido = int(_tid)
+                _dest_tomador = db.execute(text(
+                    "SELECT nome_razao_social, cpf_cnpj FROM destinatarios_nfe "
+                    "WHERE destinatario_id = :did AND cliente_id = :cid"
+                ), {'did': tomador_id_resolvido, 'cid': cliente_id}).mappings().first()
+        except Exception as _exc:
+            print(f"[NFSE] aviso: nao resolvi o tomador pelo id: {_exc}")
+
         # Coletar dados do formulário
         dados, prestador_dict = _coletar_dados_prestador_nfse(request.form, prestador_data)
+
+        # completa o tomador com o que veio do cadastro, quando o hidden veio vazio
+        if _dest_tomador:
+            if not (dados.get('tomador_razao_social') or '').strip():
+                dados['tomador_razao_social'] = _dest_tomador['nome_razao_social'] or ''
+            if not (dados.get('tomador_cpf_cnpj') or '').strip():
+                dados['tomador_cpf_cnpj'] = _dest_tomador['cpf_cnpj'] or ''
         
         # Criar objeto NFS-e
         nfse = criar_nfse_de_formulario(dados, prestador_dict)
         
         # Inicializar serviço
         ambiente = dados.get('ambiente', 'homologacao')
-        service = NFSeService(
-            ambiente=ambiente,
-            municipio_slug=dados.get('giss_municipio_slug') or None,
-            ws_host=dados.get('giss_ws_host') or None,
-        )
-        
-        # Gerar XML do RPS
-        xml_rps = service.gerar_xml_rps(nfse)
+        if provedor_configurado(cliente_id):
+            # Sistema Nacional NFS-e: emissão síncrona, sem RPS/lote.
+            service = NfseNacionalServiceAdapter(ambiente=ambiente)
+            xml_rps = None            # a DPS é montada no envio
+            usa_nacional = True
+        else:
+            service = NFSeService(
+                ambiente=ambiente,
+                municipio_slug=dados.get('giss_municipio_slug') or None,
+                ws_host=dados.get('giss_ws_host') or None,
+            )
+            xml_rps = service.gerar_xml_rps(nfse)
+            usa_nacional = False
         
         # Status inicial
         status = '0'  # Pendente
         protocolo = None
         numero_nfse = None
         mensagem_erro = None
+        chave_nacional = None      # chave de acesso de 50 digitos (ADN)
+        xml_nfse_resp = None       # CompNfse devolvido pelo provedor
         
         # Tentar enviar para o webservice GISS Online
         try:
@@ -488,9 +549,39 @@ def emitir():
             
             if sucesso:
                 protocolo = resposta.get('protocolo')
-                status = '2'  # Aguardando Processamento
-                print(f"[NFSE] ✅ Enviado com sucesso! Protocolo: {protocolo}")
-                flash(f"RPS enviado para processamento! Protocolo: {protocolo}", "success")
+                # O provedor nacional autoriza de forma sincrona: devolve a chave
+                # de 50 digitos e o XML da nota. Aproveitamos os dois.
+                chave_nacional = (
+                    resposta.get('chave_acesso')
+                    or resposta.get('chave_nota_nacional')
+                    or protocolo
+                )
+                xml_nfse_resp = resposta.get('xml_nfse')
+
+                # numero da NFS-e: NUNCA aceitar a chave de 50 digitos aqui.
+                # Versoes antigas do adapter devolviam a chave no campo
+                # 'numero_nfse', e era exatamente isso que a tela mostrava.
+                _num_informado = resposta.get('numero_nfse')
+                if _num_informado and len(re.sub(r"\D", "", str(_num_informado))) >= 40:
+                    _num_informado = None
+                numero_nfse = (
+                    _num_informado
+                    or _numero_nfse_do_xml(xml_nfse_resp)
+                    or _numero_nfse_da_chave(chave_nacional)
+                )
+
+                if chave_nacional and xml_nfse_resp:
+                    status = '1'  # Autorizada (retorno sincrono do ADN)
+                else:
+                    status = '2'  # Aguardando Processamento (fluxo GISS)
+
+                print(f"[NFSE] ✅ Enviado com sucesso! Protocolo: {protocolo} "
+                      f"numero={numero_nfse} chave={chave_nacional}")
+                flash(
+                    f"NFS-e autorizada! Número {numero_nfse or '-'} — "
+                    f"chave {chave_nacional or protocolo}",
+                    "success",
+                )
             else:
                 mensagem_erro = _montar_resumo_falha_envio_nfse(resposta, ambiente)
                 print(f"[NFSE] ⚠️ Erro no envio: {mensagem_erro}")
@@ -577,7 +668,7 @@ def emitir():
             'optante_simples_nacional': dados.get('optante_simples_nacional', True),
             'incentivador_cultural': dados.get('incentivador_cultural', False),
             # Campos de controle
-            'xml_rps': xml_rps,
+            'xml_rps': (xml_rps or nfse.xml_rps),
             'status': status,
             'ambiente': ambiente,
             'protocolo': protocolo,
@@ -591,6 +682,29 @@ def emitir():
         
         if not nfse_id:
             raise Exception("Erro ao obter ID da NFS-e inserida")
+
+        # Numero e chave da NFS-e nacional: gravados em UPDATE, para nao
+        # depender do formato do INSERT. Antes, esses campos nunca eram salvos
+        # e a lista mostrava "Nenhum numero".
+        try:
+            db.execute(text("""
+                UPDATE nfse
+                   SET numero_nfse = COALESCE(:numero, numero_nfse),
+                       chave_nota_nacional = COALESCE(:chave, chave_nota_nacional),
+                       xml_nfse = COALESCE(:xml, xml_nfse),
+                       tomador_id = COALESCE(:tomador, tomador_id)
+                 WHERE id = :nfse_id
+            """), {
+                'numero': str(numero_nfse) if numero_nfse else None,
+                'chave': chave_nacional,
+                'xml': xml_nfse_resp,
+                'tomador': tomador_id_resolvido,
+                'nfse_id': nfse_id,
+            })
+            db.commit()
+        except Exception as _exc:
+            db.rollback()
+            print(f"[NFSE] aviso: nao gravei numero/chave da nota: {_exc}")
 
         # Se o provedor estiver indisponível, agenda reenvio automático em background.
         if not protocolo and mensagem_erro:
@@ -678,12 +792,18 @@ def preview_xml():
         nfse = criar_nfse_de_formulario(dados, prestador_dict)
 
         ambiente = dados.get('ambiente', 'homologacao')
-        service = NFSeService(
-            ambiente=ambiente,
-            municipio_slug=dados.get('giss_municipio_slug') or None,
-            ws_host=dados.get('giss_ws_host') or None,
-        )
-        xml_rps = service.gerar_xml_rps(nfse)
+        if provedor_configurado(dados.get('cliente_id')):
+            from services.nfse_nacional_adapter import montar_dados_dps
+            import nfse_nacional_service as _nacional
+            _dados_dps = montar_dados_dps(nfse)
+            xml_rps, _ = _nacional.construir_dps(_dados_dps)
+        else:
+            service = NFSeService(
+                ambiente=ambiente,
+                municipio_slug=dados.get('giss_municipio_slug') or None,
+                ws_host=dados.get('giss_ws_host') or None,
+            )
+            xml_rps = service.gerar_xml_rps(nfse)
 
         return jsonify({'success': True, 'xml_preview': xml_rps, 'message': 'XML gerado com sucesso (preview)'})
     except Exception as e:
@@ -925,7 +1045,32 @@ def cancelar(nfse_id):
             motivo = request.form.get('motivo_cancelamento', '1')
             
             # TODO: Implementar cancelamento real no webservice GISS
-            
+
+            if provedor_configurado(cliente_id):
+                chave_c = (nfse_data.get('protocolo')
+                           or nfse_data.get('numero_nfse') or '')
+                chave_c = ''.join(ch for ch in str(chave_c) if ch.isdigit())
+                if len(chave_c) != 50:
+                    flash("NFS-e sem chave de acesso de 50 dígitos; "
+                          "não é possível cancelar pelo Sistema Nacional.", "danger")
+                    return redirect(url_for('nfse.list_nfse'))
+
+                cod_c = int(motivo) if str(motivo).isdigit() else 1
+                textos_c = {1: "Erro na emissao", 2: "Servico nao prestado", 9: "Outros"}
+                adapter_c = NfseNacionalServiceAdapter(
+                    ambiente=nfse_data.get('ambiente') or 'producao')
+
+                ok_canc, resp_canc = adapter_c.cancelar_nfse(
+                    chave=chave_c,
+                    motivo=request.form.get('descricao_motivo') or textos_c[cod_c],
+                    codigo=cod_c,
+                    db_session=db,
+                    cliente_id=cliente_id,
+                )
+                if not ok_canc:
+                    flash(f"Cancelamento recusado: {resp_canc.get('mensagem')}", "danger")
+                    return redirect(url_for('nfse.list_nfse'))
+
             # Atualizar status no banco
             update_query = text("""
                 UPDATE nfse SET status = '3', updated_at = :updated_at

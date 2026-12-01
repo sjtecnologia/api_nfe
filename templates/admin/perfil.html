@@ -64,6 +64,24 @@
             </dl>
         </div>
     </div>
+
+    {# Cadastro da própria empresa: o usuário admin também precisa deste atalho.
+       A edição da empresa é a rota admin.edit_cliente, que exige a permissão
+       clientes.edit. O Admin tem as 93 permissões; o Super_Admin também. #}
+    {% if cliente_atual %}
+    <div class="card shadow-sm mb-4">
+        <div class="card-body d-flex justify-content-between align-items-center">
+            <div>
+                <h2 class="h6 mb-1"><i class="fas fa-building me-2"></i>Dados da empresa</h2>
+                <div class="text-muted small">{{ cliente_atual.razao_social }}</div>
+            </div>
+            <a href="{{ url_for('admin.edit_cliente', cliente_id=cliente_atual.cliente_id) }}"
+               class="btn btn-primary">
+                <i class="fas fa-pen me-1"></i>Editar dados da empresa
+            </a>
+        </div>
+    </div>
+    {% endif %}
     {% else %}
         <div class="alert alert-warning">Usuário não encontrado.</div>
     {% endif %}

@@ -177,7 +177,11 @@ def dashboard(cliente_hash):
         for row in ultimas_nfes_result:
             try:
                 nfe_dict = dict(row._mapping)
-                print(f"  NFe ID {nfe_dict.get('nfe_emitida_id')}: Status={nfe_dict.get('status')}, Data={nfe_dict.get('data_criacao')}")
+                # o filtro status_label usa o tipo para escolher a tabela certa
+                nfe_dict.setdefault('tipo_documento',
+                                    'NFS-e' if str(nfe_dict.get('tipo_nfe', '')).upper() == 'NFS-E' else 'NF-e')
+                print(f"  Documento {nfe_dict.get('id')} ({nfe_dict.get('tipo_documento')}): "
+                      f"Status={nfe_dict.get('status')}, Data={nfe_dict.get('data_criacao')}")
                 
                 # CORRIGIDO: Usar valor_total do banco ou extrair do JSON como fallback
                 try:

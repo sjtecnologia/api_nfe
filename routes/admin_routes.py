@@ -3833,6 +3833,54 @@ def download_template_xlsx():
     )
 
 
+def _garantir_tabelas_estoque(db):
+    """
+    Cria as tabelas de estoque/fluxo se ainda não existirem. Precisa de
+    permissão de CREATE no schema; se o banco recusar, levanta o erro para
+    quem chamou decidir (o produto ainda é salvo).
+    """
+    db.execute(text("""
+        CREATE TABLE IF NOT EXISTS estoque_movimentacoes (
+            movimentacao_id BIGSERIAL PRIMARY KEY,
+            cliente_id INTEGER NOT NULL REFERENCES clientes(cliente_id) ON DELETE CASCADE,
+            produto_id INTEGER,
+            tipo_movimentacao VARCHAR(10) NOT NULL CHECK (tipo_movimentacao IN ('ENTRADA', 'SAIDA')),
+            quantidade NUMERIC(15, 3) NOT NULL CHECK (quantidade > 0),
+            valor_unitario NUMERIC(15, 2),
+            observacao TEXT,
+            data_movimentacao TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT (NOW() AT TIME ZONE 'America/Sao_Paulo'),
+            created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT (NOW() AT TIME ZONE 'America/Sao_Paulo')
+        )
+    """))
+
+
+def _registrar_entrada_estoque(db, cliente_id, produto_id, quantidade,
+                               valor_unitario=None, observacao=None,
+                               usuario_id=None):
+    """Grava uma ENTRADA em estoque_movimentacoes."""
+    if not quantidade or float(quantidade) <= 0:
+        return None
+    _garantir_tabelas_estoque(db)
+    row = db.execute(text("""
+        INSERT INTO estoque_movimentacoes (
+            cliente_id, produto_id, tipo_movimentacao, quantidade,
+            valor_unitario, observacao, created_by_user_id
+        ) VALUES (
+            :cid, :pid, 'ENTRADA', :qtd, :valor, :obs, :uid
+        )
+        RETURNING movimentacao_id
+    """), {
+        'cid': int(cliente_id),
+        'pid': int(produto_id),
+        'qtd': float(quantidade),
+        'valor': float(valor_unitario) if valor_unitario not in (None, '') else None,
+        'obs': observacao or 'Estoque inicial do cadastro do produto',
+        'uid': usuario_id,
+    }).fetchone()
+    return int(row.movimentacao_id) if row else None
+
+
 @admin_bp.route('/produtos/add', methods=['GET'])
 @login_required
 @permission_required('produtos.create')
@@ -3915,14 +3963,39 @@ def store_produto():
             'created_by_user_id': current_user.id,
             'ativo': True
         }
-        db.execute(text("""
+        novo = db.execute(text("""
             INSERT INTO produtos (cliente_id, codigo_interno, descricao, unidade_comercial, tipo_item, preco_unitario_padrao,
                       ncm_id, cfop_id, origem_mercadoria, cest, cst_id, csosn_id, created_by_user_id, ativo)
             VALUES (:cliente_id, :codigo_interno, :descricao, :unidade_comercial, :tipo_item, :preco_unitario_padrao,
                 :ncm_id, :cfop_id, :origem_mercadoria, :cest, :cst_id, :csosn_id, :created_by_user_id, :ativo)
-        """), data)
+            RETURNING produto_id
+        """), data).fetchone()
+
+        # Quantidade inicial em estoque: informação do cadastro vira uma
+        # movimentação de ENTRADA, para o produto já nascer disponível na
+        # tela de Controle de Estoque (saldo calculado a partir das movimentações).
+        qtd_inicial = get_or_none('quantidade_inicial', float)
+        custo_inicial = get_or_none('custo_inicial', float)
+        if novo and qtd_inicial and qtd_inicial > 0:
+            try:
+                _registrar_entrada_estoque(
+                    db,
+                    cliente_id=int(cliente_id),
+                    produto_id=int(novo.produto_id),
+                    quantidade=float(qtd_inicial),
+                    valor_unitario=custo_inicial,
+                    usuario_id=getattr(current_user, 'id', None),
+                )
+            except Exception as exc_est:
+                db.rollback()
+                logger.error("[X] Erro ao registrar estoque inicial: %s", exc_est)
+                flash('Produto criado, mas o estoque inicial não foi lançado. '
+                      'Verifique se o Controle de Estoque está instalado.', 'warning')
+
         db.commit()
         flash('Produto criado', 'success')
+        if qtd_inicial and qtd_inicial > 0:
+            flash(f'Estoque inicial de {qtd_inicial:g} unidade(s) lançado.', 'info')
         # Redireciona para edição do cliente, aba produtos
         return redirect(url_for('admin.edit_cliente', cliente_id=cliente_id) + '#produtos')
     except Exception as e:
@@ -4947,11 +5020,25 @@ def perfil():
         """), {'id': current_user.id}).fetchall()
         usuario_clientes = [dict(row._mapping) for row in clientes]
 
+        # Cliente atual da sessão: é a "empresa" do usuário. Sem isso o
+        # admin não tinha, na própria tela de perfil, caminho para editar os
+        # dados cadastrais da empresa dele.
+        cliente_atual = None
+        cid = session.get('current_client_id')
+        if cid:
+            for c in usuario_clientes:
+                if c.get('cliente_id') == cid:
+                    cliente_atual = c
+                    break
+        if cliente_atual is None and len(usuario_clientes) == 1:
+            cliente_atual = usuario_clientes[0]
+
         return render_template(
             'admin/perfil.html',
             usuario=usuario,
             usuario_roles=usuario_roles,
-            usuario_clientes=usuario_clientes
+            usuario_clientes=usuario_clientes,
+            cliente_atual=cliente_atual
         )
     except Exception as e:
         logger.error(f"[X] Erro perfil: {e}")

@@ -245,20 +245,12 @@
                                     <td class="text-nowrap">{{ nfe.data_criacao.strftime('%d/%m/%Y %H:%M') if nfe.data_criacao else '-' }}</td>
                                     <td class="text-nowrap">R$ {{ "%.2f"|format(nfe.valor_total or 0) }}</td>
                                     <td>
-                                        {% if nfe.status|upper == 'AUTORIZADA' %}
-                                            <span class="badge bg-success">Autorizada</span>
-                                        {% elif nfe.status|upper == 'REJEITADA' %}
-                                            <span class="badge bg-danger"
-                                                  {% if nfe.mensagem_sefaz %}data-bs-toggle="tooltip" data-bs-placement="top" title="{{ nfe.mensagem_sefaz }}"{% endif %}>
-                                                Rejeitada
-                                            </span>
-                                        {% elif nfe.status|upper == 'PROCESSANDO' %}
-                                            <span class="badge bg-warning">Processando</span>
-                                        {% elif nfe.status|upper == 'RASCUNHO' %}
-                                            <span class="badge bg-secondary">Rascunho</span>
-                                        {% else %}
-                                            <span class="badge bg-secondary">{{ nfe.status|title if nfe.status else 'N/A' }}</span>
-                                        {% endif %}
+                                        {% set rotulo = nfe.status|status_label %}
+                                        {% set cor = nfe.status|status_cor %}
+                                        <span class="badge bg-{{ cor }}"
+                                              {% if nfe.mensagem_sefaz %}data-bs-toggle="tooltip" data-bs-placement="top" title="{{ nfe.mensagem_sefaz }}"{% endif %}>
+                                            {{ rotulo }}
+                                        </span>
                                     </td>
                                     <td class="pe-3">
                                         {% if nfe.tipo_documento == 'NFS-e' %}

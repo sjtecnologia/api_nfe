@@ -112,3 +112,15 @@ analise_*.py
 
 # CA bundle publico (nao e segredo)
 !ca-bundle-icpbrasil.pem
+
+# Dados e artefatos locais
+/Documentacao/backup db
+/Documentacao/deploy_id_rsa*
+/instance/private_uploads/
+/instance/nfe_lote_xml/
+/instance/uploads/
+/artifacts/e2e/
+node_modules/
+._*
+*.bak_*
+*.backup_*

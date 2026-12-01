@@ -78,8 +78,40 @@ logger = logging.getLogger(__name__)
 admin_api_bp = Blueprint('admin_api', __name__)
 
 
+_ESTOQUE_CAIXA_TABELAS_OK = False
+
+
 def _ensure_estoque_caixa_tables(db):
-    """Cria as tabelas de estoque/caixa caso a migração ainda não tenha sido aplicada."""
+    """
+    Garante as tabelas de estoque/caixa.
+
+    IMPORTANTE: só tenta UMA vez por processo. O usuário de runtime
+    (`emitemax_app`) não tem privilégio de CREATE no schema public — rodar o
+    CREATE a cada request fazia a tela inteira morrer com
+    "psycopg2.errors.InsufficientPrivilege: permission denied for schema public".
+    As tabelas devem ser criadas por migração (database/migrations/008_...sql).
+    Se o banco recusar, a tela segue vazia em vez de estourar erro.
+    """
+    global _ESTOQUE_CAIXA_TABELAS_OK
+    if _ESTOQUE_CAIXA_TABELAS_OK:
+        return True
+    try:
+        _criar_estoque_caixa_tables(db)
+        _ESTOQUE_CAIXA_TABELAS_OK = True
+        return True
+    except Exception as exc:
+        try:
+            db.rollback()          # sem isso a sessão do Postgres fica abortada
+        except Exception:
+            pass
+        logger.warning(
+            "Estoque/fluxo de caixa: não foi possível garantir as tabelas "
+            "(%s). Rode a migração database/migrations/008_create_estoque_fluxo_caixa.sql "
+            "com um usuário que tenha permissão de CREATE.", exc)
+        return False
+
+
+def _criar_estoque_caixa_tables(db):
     db.execute(text("""
         CREATE TABLE IF NOT EXISTS estoque_movimentacoes (
             movimentacao_id BIGSERIAL PRIMARY KEY,
@@ -231,8 +263,642 @@ def _executar_agregador_inteligencia(aggregator_class):
         db.close()
 
 
+# ---------------------------------------------------------------------------
+# Rótulo de status para os dashboards (NF-e, NFC-e e NFS-e)
+# ---------------------------------------------------------------------------
+# A NF-e guarda status como texto ('AUTORIZADA', 'REJEITADA'...).
+# A NFS-e guarda CHAR de 1 dígito:
+#   0 = Pendente / não enviada
+#   1 = Autorizada (confirmada no portal)
+#   2 = Enviada, aguardando processamento
+#   3 = Cancelada
+#   4 = Rejeitada
+# Sem esta tradução o dashboard mostrava "3" para o usuário, enquanto a NF-e
+# mostrava "Autorizada" no mesmo lugar.
+_STATUS_NFSE = {
+    "0": ("Pendente", "secondary"),
+    "1": ("Autorizada", "success"),
+    "2": ("Aguardando processamento", "warning"),
+    "3": ("Cancelada", "danger"),
+    "4": ("Rejeitada", "dark"),
+}
+
+_STATUS_NFE = {
+    "AUTORIZADA": ("Autorizada", "success"),
+    "AUTORIZADO": ("Autorizada", "success"),
+    "REJEITADA": ("Rejeitada", "danger"),
+    "REJEITADO": ("Rejeitada", "danger"),
+    "CANCELADA": ("Cancelada", "danger"),
+    "CANCELADO": ("Cancelada", "danger"),
+    "PROCESSANDO": ("Processando", "warning"),
+    "ENVIADA": ("Enviada", "info"),
+    "RASCUNHO": ("Rascunho", "secondary"),
+    "DENEGADA": ("Denegada", "dark"),
+    "INUTILIZADA": ("Inutilizada", "dark"),
+}
+
+
+def status_label(valor, tipo_documento=None):
+    """Devolve (texto, cor_do_badge) para o status de qualquer documento."""
+    if valor is None or str(valor).strip() == "":
+        return ("Não informado", "secondary")
+
+    bruto = str(valor).strip()
+    eh_nfse = (tipo_documento or "").lower().startswith("nfs")
+
+    if eh_nfse or (len(bruto) == 1 and bruto in _STATUS_NFSE):
+        texto, cor = _STATUS_NFSE.get(bruto, ("Desconhecido", "secondary"))
+        return (texto, cor)
+
+    texto, cor = _STATUS_NFE.get(bruto.upper(), (None, None))
+    if texto:
+        return (texto, cor)
+
+    # texto livre: mostra capitalizado, sem inventar semântica
+    return (bruto.replace("_", " ").title(), "secondary")
+
+
+@admin_api_bp.app_template_filter("status_label")
+def status_label_filter(valor):
+    """{{ nfse.status|status_label }} -> 'Cancelada'"""
+    return status_label(valor)[0]
+
+
+@admin_api_bp.app_template_filter("status_cor")
+def status_cor_filter(valor):
+    """{{ nfse.status|status_cor }} -> 'danger'"""
+    return status_label(valor)[1]
+
+
+@admin_api_bp.app_template_filter("status_badge")
+def status_badge_filter(valor, tipo_documento=None):
+    """HTML pronto do badge, para usar com |safe."""
+    texto, cor = status_label(valor, tipo_documento)
+    return f'<span class="badge bg-{cor}">{texto}</span>'
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Caixa a partir de nota emitida + edição de lançamentos
+# ─────────────────────────────────────────────────────────────────────────────
+# O usuário escolhe uma nota já autorizada (NFS-e de serviço ou NF-e de venda),
+# informa data, categoria, forma de pagamento e descrição, e isso cria um
+# lançamento de RECEITA no fluxo de caixa.
+#
+# O vínculo nota→lançamento é gravado num MARCADOR dentro da observação
+# ([NFS-e#56]). Não usamos coluna nova nem tabela nova de propósito: o usuário
+# de runtime (emitemax_app) não tem CREATE nem ALTER no schema public — só
+# INSERT/UPDATE/SELECT/DELETE nas tabelas existentes.
+
+CATEGORIA_POR_TIPO = {
+    'NFS-e': 'Prestação de serviços',
+    'NF-e': 'Venda de produtos',
+    'NFC-e': 'Venda de produtos',
+}
+
+REGEX_MARCADOR = None      # preenchido em _notas_recebidas (import local)
+
+
+def _so_data(v):
+    """Normaliza data para 'AAAA-MM-DD'. Aceita datetime, date, texto ou None."""
+    if not v:
+        return None
+    if hasattr(v, 'strftime'):
+        return v.strftime('%Y-%m-%d')
+    txt = str(v).strip()
+    return txt[:10] if len(txt) >= 10 else txt
+
+
+def _marcador(tipo, nota_id):
+    """Identificador do vínculo gravado na observação do lançamento."""
+    return f"[{tipo}#{int(nota_id)}]"
+
+
+def _nota_ja_recebida(db, cliente_id, tipo, nota_id):
+    """Devolve o lancamento_id que já recebeu esta nota, ou None."""
+    import re
+    try:
+        r = db.execute(text("""
+            SELECT lancamento_id FROM fluxo_caixa_lancamentos
+            WHERE cliente_id = :cid
+              AND observacao LIKE :marca
+            ORDER BY lancamento_id DESC
+            LIMIT 1
+        """), {'cid': cliente_id, 'marca': f"%{_marcador(tipo, nota_id)}%"}).fetchone()
+        return int(r[0]) if r else None
+    except Exception:
+        db.rollback()
+        return None
+
+
+def _notas_recebidas(db, cliente_id):
+    """Conjunto de (tipo, id) que já têm recebimento lançado."""
+    import re          # local: este módulo não importa 're' no topo
+    achadas = set()
+    try:
+        rows = db.execute(text("""
+            SELECT observacao FROM fluxo_caixa_lancamentos
+            WHERE cliente_id = :cid AND observacao LIKE '%[%#%]%'
+        """), {'cid': cliente_id}).mappings().all()
+    except Exception:
+        db.rollback()
+        return achadas
+    padrao = re.compile(r"\[(NFS-e|NF-e|NFC-e)#([0-9]+)\]")
+    for r in rows:
+        for tipo, num in padrao.findall(r['observacao'] or ''):
+            achadas.add((tipo, int(num)))
+    return achadas
+
+
+def _categorias_receita(db, cliente_id):
+    """Categorias ativas de RECEITA do cliente, por nome."""
+    try:
+        rows = db.execute(text("""
+            SELECT nome FROM fluxo_caixa_categorias
+            WHERE cliente_id = :cid AND ativo = true AND tipo_lancamento = 'RECEITA'
+            ORDER BY nome
+        """), {'cid': cliente_id}).fetchall()
+        return [r[0] for r in rows]
+    except Exception:
+        db.rollback()
+        return []
+
+
+@admin_api_bp.route('/api/caixa/notas-a-receber', methods=['GET'])
+@login_required
+def api_caixa_notas_a_receber():
+    """Lista notas autorizadas que podem gerar recebimento no caixa."""
+    db = next(get_db())
+    try:
+        cliente_id = _resolve_cliente_id_admin_api()
+
+        # NFS-e: status '1' = autorizada
+        nfse_rows = db.execute(text("""
+            SELECT n.id, n.numero_rps AS numero, n.data_emissao AS data,
+                   n.valor_servicos AS valor, n.status,
+                   n.protocolo AS chave, n.tomador_razao_social AS participante,
+                   'NFS-e' AS tipo
+            FROM nfse n
+            WHERE n.cliente_id = :cid
+              AND n.status = '1'
+            ORDER BY n.data_emissao DESC
+            LIMIT 200
+        """), {'cid': cliente_id}).mappings().all()
+
+        # NF-e: status textual
+        nfe_rows = db.execute(text("""
+            SELECT e.nfe_emitida_id AS id, e.numero, e.data_criacao AS data,
+                   e.valor_total AS valor, e.status,
+                   e.chave_acesso AS chave,
+                   e.destinatario_razao_social AS participante,
+                   'NF-e' AS tipo
+            FROM nfe_emitidas e
+            WHERE e.cliente_id = :cid
+              AND UPPER(e.status) IN ('AUTORIZADA', 'AUTORIZADO')
+            ORDER BY e.data_criacao DESC
+            LIMIT 200
+        """), {'cid': cliente_id}).mappings().all()
+
+        recebidas = _notas_recebidas(db, cliente_id)
+
+        notas = []
+        for r in list(nfse_rows) + list(nfe_rows):
+            d = dict(r)
+            d['id'] = int(d['id'])
+            d['valor'] = float(d['valor'] or 0)
+            d['data'] = _so_data(d['data'])
+            d['ja_recebida'] = (d['tipo'], d['id']) in recebidas
+            d['marcador'] = _marcador(d['tipo'], d['id'])
+            d['categoria_sugerida'] = CATEGORIA_POR_TIPO.get(d['tipo'])
+            notas.append(d)
+
+        notas.sort(key=lambda x: (x['data'] or ''), reverse=True)
+        return jsonify({
+            'success': True,
+            'notas': notas,
+            'categorias_receita': _categorias_receita(db, cliente_id),
+            'total': len(notas),
+        })
+    except Exception as exc:
+        db.rollback()
+        logger.error('notas-a-receber: %s', exc, exc_info=True)
+        return jsonify({'success': False, 'error': str(exc)}), 500
+    finally:
+        db.close()
+
+
+@admin_api_bp.route('/api/caixa/receber-nota', methods=['POST'])
+@login_required
+def api_caixa_receber_nota():
+    """
+    Cria a RECEITA no fluxo de caixa a partir de uma nota autorizada.
+
+    Aceita data, categoria, forma de pagamento, descrição e observação. Valores
+    não informados caem no padrão da nota.
+    """
+    db = next(get_db())
+    try:
+        cliente_id = _resolve_cliente_id_admin_api()
+        payload = request.get_json(silent=True) or {}
+
+        tipo = (payload.get('nota_tipo') or '').strip()
+        nota_id = payload.get('nota_id')
+        forma = (payload.get('forma_pagamento') or '').strip() or None
+        data_receb = (payload.get('data_recebimento') or '').strip() or None
+        valor_inf = payload.get('valor')
+        observacao_user = (payload.get('observacao') or '').strip()
+        categoria_inf = (payload.get('categoria') or '').strip()
+        descricao_inf = (payload.get('descricao') or '').strip()
+
+        if tipo not in CATEGORIA_POR_TIPO:
+            raise ValueError('nota_tipo deve ser NFS-e, NF-e ou NFC-e')
+        if nota_id in (None, ''):
+            raise ValueError('nota_id é obrigatório')
+
+        # ---- busca a nota e confere que pertence ao cliente
+        if tipo == 'NFS-e':
+            row = db.execute(text("""
+                SELECT id, valor_servicos AS valor, status, numero_rps AS numero,
+                       protocolo AS chave, tomador_razao_social AS participante
+                FROM nfse
+                WHERE id = :i AND cliente_id = :cid
+            """), {'i': int(nota_id), 'cid': cliente_id}).mappings().first()
+            if not row:
+                raise PermissionError('NFS-e não encontrada para este cliente')
+            if str(row['status']) != '1':
+                raise ValueError(
+                    f"Só é possível receber NFS-e autorizada (status atual {row['status']}).")
+        else:
+            row = db.execute(text("""
+                SELECT nfe_emitida_id AS id, valor_total AS valor, status,
+                       numero, chave_acesso AS chave,
+                       destinatario_razao_social AS participante
+                FROM nfe_emitidas
+                WHERE nfe_emitida_id = :i AND cliente_id = :cid
+            """), {'i': int(nota_id), 'cid': cliente_id}).mappings().first()
+            if not row:
+                raise PermissionError('NF-e não encontrada para este cliente')
+            if str(row['status']).upper() not in ('AUTORIZADA', 'AUTORIZADO'):
+                raise ValueError(
+                    f"Só é possível receber NF-e autorizada (status atual {row['status']}).")
+
+        valor = float(valor_inf) if valor_inf not in (None, '') else float(row['valor'] or 0)
+        if valor <= 0:
+            raise ValueError('valor deve ser maior que zero')
+
+        # ---- já recebida?
+        ja_id = _nota_ja_recebida(db, cliente_id, tipo, nota_id)
+        if ja_id:
+            raise ValueError(
+                f'Esta nota já foi recebida no caixa (lançamento {ja_id}).')
+
+        # ---- categoria: a informada (validada) ou a padrão do tipo
+        if categoria_inf:
+            cat = db.execute(text("""
+                SELECT nome FROM fluxo_caixa_categorias
+                WHERE cliente_id = :cid AND ativo = true
+                  AND tipo_lancamento = 'RECEITA'
+                  AND LOWER(nome) = LOWER(:nome)
+                LIMIT 1
+            """), {'cid': cliente_id, 'nome': categoria_inf}).fetchone()
+            if not cat:
+                raise ValueError(
+                    f'Categoria de receita inválida: {categoria_inf}. '
+                    'Selecione uma categoria cadastrada.')
+            categoria_nome = cat[0]
+        else:
+            categoria_nome = CATEGORIA_POR_TIPO[tipo]
+            cat = db.execute(text("""
+                SELECT nome FROM fluxo_caixa_categorias
+                WHERE cliente_id = :cid AND ativo = true
+                  AND tipo_lancamento = 'RECEITA'
+                  AND LOWER(nome) = LOWER(:nome)
+                LIMIT 1
+            """), {'cid': cliente_id, 'nome': categoria_nome}).fetchone()
+            if cat:
+                categoria_nome = cat[0]
+            else:
+                try:
+                    db.execute(text("""
+                        INSERT INTO fluxo_caixa_categorias
+                            (cliente_id, nome, tipo_lancamento, ativo)
+                        VALUES (:cid, :nome, 'RECEITA', true)
+                    """), {'cid': cliente_id, 'nome': categoria_nome})
+                    db.commit()
+                except Exception:
+                    db.rollback()          # tabela pode não existir
+                    categoria_nome = 'Receita'
+
+        numero = row['numero'] or row['id']
+        if descricao_inf:
+            descricao = descricao_inf
+        else:
+            descricao = f"Recebimento {tipo} #{numero}"
+            if row['participante']:
+                descricao += f" — {row['participante']}"
+
+        # a observação carrega o marcador que impede receber a mesma nota 2x
+        obs_final = _marcador(tipo, nota_id)
+        if observacao_user:
+            obs_final += f" {observacao_user}"
+        if row['chave']:
+            obs_final += f" | chave {row['chave']}"
+
+        dt_rec = None
+        if data_receb:
+            dt_rec = datetime.strptime(data_receb, '%Y-%m-%d')
+
+        novo = db.execute(text("""
+            INSERT INTO fluxo_caixa_lancamentos (
+                cliente_id, tipo_lancamento, categoria, descricao, valor,
+                forma_pagamento, observacao, data_lancamento, created_by_user_id
+            ) VALUES (
+                :cid, 'RECEITA', :categoria, :descricao, :valor,
+                :forma, :obs,
+                COALESCE(:dt, NOW() AT TIME ZONE 'America/Sao_Paulo'), :uid
+            )
+            RETURNING lancamento_id
+        """), {
+            'cid': cliente_id, 'categoria': categoria_nome, 'descricao': descricao,
+            'valor': valor, 'forma': forma, 'obs': obs_final, 'dt': dt_rec,
+            'uid': getattr(current_user, 'id', None),
+        }).fetchone()
+
+        db.commit()
+        return jsonify({
+            'success': True,
+            'lancamento_id': int(novo.lancamento_id),
+            'valor': valor,
+            'categoria': categoria_nome,
+            'descricao': descricao,
+            'marcador': _marcador(tipo, nota_id),
+        }), 201
+    except PermissionError as exc:
+        db.rollback()
+        return jsonify({'success': False, 'error': str(exc)}), 403
+    except ValueError as exc:
+        db.rollback()
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    except Exception as exc:
+        db.rollback()
+        logger.error('receber-nota: %s', exc, exc_info=True)
+        return jsonify({'success': False, 'error': str(exc)}), 500
+    finally:
+        db.close()
+
+
+@admin_api_bp.route('/api/caixa/categorias-padrao', methods=['POST'])
+@login_required
+def api_caixa_categorias_padrao():
+    """
+    Cria as categorias padrão que faltam (receita e despesa).
+
+    A tela de fluxo de caixa só oferece as categorias já cadastradas; numa
+    empresa nova isso se resume a "Venda de produtos", o que trava o registro
+    de serviços e despesas. Este endpoint completa o conjunto básico sem
+    duplicar nem reativar nada que o usuário tenha desativado de propósito.
+    """
+    db = next(get_db())
+    try:
+        cliente_id = _resolve_cliente_id_admin_api()
+
+        PADRAO = [
+            ('Prestação de serviços', 'RECEITA', 'Serviços prestados'),
+            ('Venda de produtos', 'RECEITA', 'Vendas de mercadorias'),
+            ('Outras receitas', 'RECEITA', 'Receitas diversas'),
+            ('Aluguel', 'DESPESA', 'Aluguel do imóvel'),
+            ('Salários', 'DESPESA', 'Folha de pagamento'),
+            ('Fornecedores', 'DESPESA', 'Compra de mercadorias e insumos'),
+            ('Impostos', 'DESPESA', 'Tributos e taxas'),
+            ('Energia elétrica', 'DESPESA', 'Conta de luz'),
+            ('Água', 'DESPESA', 'Conta de água'),
+            ('Internet e telefone', 'DESPESA', 'Telecomunicações'),
+            ('Marketing', 'DESPESA', 'Publicidade e propaganda'),
+            ('Manutenção', 'DESPESA', 'Manutenção e reparos'),
+            ('Outras despesas', 'DESPESA', 'Despesas diversas'),
+        ]
+
+        criadas, existentes, falhas = [], [], []
+        for nome, tipo, descr in PADRAO:
+            ja = db.execute(text("""
+                SELECT categoria_id FROM fluxo_caixa_categorias
+                WHERE cliente_id = :cid AND tipo_lancamento = :t
+                  AND LOWER(nome) = LOWER(:n)
+                LIMIT 1
+            """), {'cid': cliente_id, 't': tipo, 'n': nome}).fetchone()
+            if ja:
+                existentes.append(nome)
+                continue
+            try:
+                db.execute(text("""
+                    INSERT INTO fluxo_caixa_categorias
+                        (cliente_id, nome, tipo_lancamento, descricao, ativo,
+                         created_by_user_id)
+                    VALUES (:cid, :n, :t, :d, true, :uid)
+                """), {'cid': cliente_id, 'n': nome, 't': tipo, 'd': descr,
+                       'uid': getattr(current_user, 'id', None)})
+                criadas.append(nome)
+            except Exception:
+                db.rollback()
+                falhas.append(nome)
+
+        db.commit()
+        return jsonify({
+            'success': True,
+            'criadas': criadas,
+            'ja_existentes': existentes,
+            'falhas': falhas,
+            'total_criadas': len(criadas),
+        }), 201 if criadas else 200
+    except Exception as exc:
+        db.rollback()
+        logger.error('categorias-padrao: %s', exc, exc_info=True)
+        return jsonify({'success': False, 'error': str(exc)}), 500
+    finally:
+        db.close()
+
+
+@admin_api_bp.route('/api/caixa/lancamento/<int:lancamento_id>', methods=['GET'])
+@login_required
+def api_caixa_lancamento_detalhe(lancamento_id):
+    """Devolve um lançamento do caixa para o formulário de edição."""
+    db = next(get_db())
+    try:
+        cliente_id = _resolve_cliente_id_admin_api()
+        r = db.execute(text("""
+            SELECT lancamento_id, tipo_lancamento, categoria, descricao, valor,
+                   forma_pagamento, observacao, data_lancamento
+            FROM fluxo_caixa_lancamentos
+            WHERE lancamento_id = :lid AND cliente_id = :cid
+        """), {'lid': int(lancamento_id), 'cid': cliente_id}).mappings().first()
+        if not r:
+            raise PermissionError('Lançamento não encontrado para este cliente')
+
+        d = dict(r)
+        d['lancamento_id'] = int(d['lancamento_id'])
+        d['valor'] = float(d['valor'] or 0)
+        d['data_lancamento'] = _so_data(d['data_lancamento'])
+        # a nota vinculada (se houver) é lida do marcador na observação
+        d['nota_vinculada'] = None
+        obs = d.get('observacao') or ''
+        import re
+        m = re.search(r"\[(NFS-e|NF-e|NFC-e)#([0-9]+)\]", obs)
+        if m:
+            d['nota_vinculada'] = {'tipo': m.group(1), 'id': int(m.group(2))}
+        return jsonify({'success': True, 'data': d})
+    except PermissionError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 403
+    except Exception as exc:
+        db.rollback()
+        logger.error('lancamento-detalhe: %s', exc, exc_info=True)
+        return jsonify({'success': False, 'error': str(exc)}), 500
+    finally:
+        db.close()
+
+
+@admin_api_bp.route('/api/caixa/lancamento/<int:lancamento_id>', methods=['PUT'])
+@login_required
+def api_caixa_lancamento_editar(lancamento_id):
+    """
+    Edita um lançamento do caixa (data, categoria, descrição, valor, forma e
+    observação). O marcador da nota, se existir, é PRESERVADO — sem ele a nota
+    poderia ser recebida de novo.
+    """
+    db = next(get_db())
+    try:
+        cliente_id = _resolve_cliente_id_admin_api()
+        payload = request.get_json(silent=True) or {}
+
+        atual = db.execute(text("""
+            SELECT lancamento_id, tipo_lancamento, categoria, descricao, valor,
+                   forma_pagamento, observacao, data_lancamento
+            FROM fluxo_caixa_lancamentos
+            WHERE lancamento_id = :lid AND cliente_id = :cid
+        """), {'lid': int(lancamento_id), 'cid': cliente_id}).mappings().first()
+        if not atual:
+            raise PermissionError('Lançamento não encontrado para este cliente')
+
+        tipo = (payload.get('tipo_lancamento') or atual['tipo_lancamento']).strip().upper()
+        if tipo not in {'RECEITA', 'DESPESA'}:
+            raise ValueError('tipo_lancamento deve ser RECEITA ou DESPESA')
+
+        categoria = (payload.get('categoria') or atual['categoria'] or '').strip()
+        descricao = (payload.get('descricao') or atual['descricao'] or '').strip()
+        if not categoria:
+            raise ValueError('categoria é obrigatória')
+        if not descricao:
+            raise ValueError('descrição é obrigatória')
+
+        if payload.get('valor') not in (None, ''):
+            valor = float(payload.get('valor'))
+        else:
+            valor = float(atual['valor'] or 0)
+        if valor <= 0:
+            raise ValueError('valor deve ser maior que zero')
+
+        forma = payload.get('forma_pagamento')
+        if forma is None:
+            forma = atual['forma_pagamento']
+
+        # observação: preserva o marcador da nota, troca só o texto do usuário
+        obs_atual = atual['observacao'] or ''
+        import re
+        m = re.search(r"\[(NFS-e|NF-e|NFC-e)#([0-9]+)\]", obs_atual)
+        marcador = m.group(0) if m else ''
+        resto_atual = obs_atual.replace(marcador, '').strip() if marcador else obs_atual
+        if payload.get('observacao') is not None:
+            nova_obs = (payload.get('observacao') or '').strip()
+        else:
+            nova_obs = resto_atual
+        # remove um sufixo de chave que já existia, para não empilhar
+        chave_txt = ''
+        mc = re.search(r"\| chave [0-9A-Z]+", obs_atual)
+        if mc and mc.group(0) not in nova_obs:
+            chave_txt = ' ' + mc.group(0)
+        obs_final = ' '.join(x for x in (marcador, nova_obs) if x).strip()
+        if chave_txt and chave_txt.strip() not in obs_final:
+            obs_final = (obs_final + chave_txt).strip()
+
+        dt = atual['data_lancamento']
+        if payload.get('data_lancamento'):
+            dt = datetime.strptime(payload['data_lancamento'], '%Y-%m-%d')
+
+        db.execute(text("""
+            UPDATE fluxo_caixa_lancamentos
+               SET tipo_lancamento = :tipo,
+                   categoria       = :categoria,
+                   descricao       = :descricao,
+                   valor           = :valor,
+                   forma_pagamento = :forma,
+                   observacao      = :obs,
+                   data_lancamento = :dt
+             WHERE lancamento_id = :lid AND cliente_id = :cid
+        """), {
+            'tipo': tipo, 'categoria': categoria, 'descricao': descricao,
+            'valor': valor, 'forma': forma, 'obs': obs_final, 'dt': dt,
+            'lid': int(lancamento_id), 'cid': cliente_id,
+        })
+        db.commit()
+        return jsonify({'success': True, 'lancamento_id': int(lancamento_id)})
+    except PermissionError as exc:
+        db.rollback()
+        return jsonify({'success': False, 'error': str(exc)}), 403
+    except ValueError as exc:
+        db.rollback()
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    except Exception as exc:
+        db.rollback()
+        logger.error('lancamento-editar: %s', exc, exc_info=True)
+        return jsonify({'success': False, 'error': str(exc)}), 500
+    finally:
+        db.close()
+
+
+@admin_api_bp.route('/api/caixa/lancamento/<int:lancamento_id>', methods=['DELETE'])
+@login_required
+def api_caixa_lancamento_excluir(lancamento_id):
+    """
+    Exclui um lançamento do caixa. Se ele veio de uma nota, a nota volta a
+    ficar pendente de recebimento (o marcador vai junto com a linha).
+    """
+    db = next(get_db())
+    try:
+        cliente_id = _resolve_cliente_id_admin_api()
+        r = db.execute(text("""
+            DELETE FROM fluxo_caixa_lancamentos
+            WHERE lancamento_id = :lid AND cliente_id = :cid
+            RETURNING lancamento_id
+        """), {'lid': int(lancamento_id), 'cid': cliente_id}).fetchone()
+        if not r:
+            raise PermissionError('Lançamento não encontrado para este cliente')
+        db.commit()
+        return jsonify({'success': True, 'lancamento_id': int(lancamento_id)})
+    except PermissionError as exc:
+        db.rollback()
+        return jsonify({'success': False, 'error': str(exc)}), 403
+    except Exception as exc:
+        db.rollback()
+        logger.error('lancamento-excluir: %s', exc, exc_info=True)
+        return jsonify({'success': False, 'error': str(exc)}), 500
+    finally:
+        db.close()
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Classificações IBS/CBS
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 
 @admin_api_bp.route('/api/classificacoes-ibs-cbs', methods=['GET'])

@@ -53,7 +53,8 @@ def _attr_id(el: Optional[Any]) -> Optional[str]:
     return el.get("Id") or el.get("id")
 
 
-def extrair_dados_nfse_nacional(xml_content: Union[str, bytes]) -> Dict[str, Any]:
+def _extrair_giss(xml_content: Union[str, bytes]) -> Dict[str, Any]:
+    """Parser do XML do GISS (CompNfse). Mantido intacto."""
     """
     Extrai os campos exigidos pelo item 2.1 da NT008 a partir do XML `CompNfse`
     retornado pelo GISS Online (SJRP, Ambiente de Dados Nacional).
@@ -286,7 +287,7 @@ def renderizar_danfse_pdf(dados: Dict[str, Any], output_pdf_path: str) -> bool:
     ])
     linha([
         ("Emitente da NFS-e", dados.get("tp_emit")),
-        ("Situação da NFS-e", "Cancelada" if dados.get("c_stat") == "2" else "Normal"),
+        ("Situação da NFS-e", dados.get("x_cstat") or ("Cancelada" if dados.get("c_stat") == "2" else "Normal")),
         ("Finalidade", dados.get("fin_nfse")),
     ])
 
@@ -405,3 +406,268 @@ def renderizar_danfse_pdf(dados: Dict[str, Any], output_pdf_path: str) -> bool:
     c.save()
     logger.info(f"DANFSe gerado com sucesso: {output_pdf_path}")
     return True
+
+
+
+# ===========================================================================
+# Parser do XML NFS-e NACIONAL (Ambiente de Dados Nacional / Sefin)
+# ===========================================================================
+#
+# Formato real (NFSe_v1.01.xsd, namespace http://www.sped.fazenda.gov.br/nfse):
+#
+#   <NFSe versao="1.01">
+#     <infNFSe Id="NFS<50 dígitos>">
+#       <xLocEmi/><xLocPrestacao/><nNFSe/><cLocIncid/><xLocIncid/><xTribNac/>
+#       <xTribMun/><xNBS/><verAplic/><ambGer/><tpEmis/><procEmi/><cStat/>
+#       <dhProc/><nDFSe/>
+#       <emit><CNPJ/><IM/><xNome/><xFant/><enderNac/><fone/><email/></emit>
+#       <valores><vBC/><pAliqAplic/><vISSQN/><vLiq/>...</valores>
+#       <DPS versao="1.01">
+#         <infDPS Id="DPS...">
+#           <tpAmb/><dhEmi/><serie/><nDPS/><dCompet/><tpEmit/><cLocEmi/>
+#           <prest><CNPJ/><IM/><xNome/><end/><fone/><email/><regTrib/></prest>
+#           <toma><CNPJ|CPF/><xNome/><end/><email/></toma>
+#           <serv><cServ><cTribNac/><cTribMun/><xDescServ/><cNBS/></cServ></serv>
+#           <valores><vServPrest><vServ/></vServPrest></valores>
+#           <IBSCBS><finNFSe/><cIndOp/><indDest/><valores>
+#             <trib><gIBSCBS><CST/><cClassTrib/></gIBSCBS></trib>
+#           </valores></IBSCBS>
+#         </infDPS>
+#       </DPS>
+#       <IBSCBS><cLocalidadeIncid/><totCIBS/></IBSCBS>
+#     </infNFSe>
+#     <Signature/>
+#   </NFSe>
+#
+# A chave de acesso do ADN NÃO está num elemento: ela é o atributo Id de
+# infNFSe, sem o literal "NFS" (TSIdNFSe = "NFS" + 50 dígitos).
+# ===========================================================================
+
+NS_NFSE = "http://www.sped.fazenda.gov.br/nfse"
+
+
+def _eh_xml_nacional(root: Any) -> bool:
+    """True quando o XML é da NFS-e nacional (NFSe/infNFSe), não do GISS."""
+    tag = etree.QName(root).localname if hasattr(etree, "QName") else root.tag.split("}")[-1]
+    if tag == "NFSe":
+        return True
+    # envelope ou wrapper
+    if root.find(".//{*}infNFSe") is not None:
+        return True
+    return False
+
+
+def _id_nfse_para_chave(inf_nfse: Any) -> Optional[str]:
+    """
+    Extrai a chave de acesso (50 dígitos) do atributo Id de infNFSe.
+
+    O atributo vem como "NFS" + 50 dígitos (TSIdNFSe). Devolve só os 50 dígitos
+    porque é assim que a consulta pública e o QR Code esperam.
+    """
+    if inf_nfse is None:
+        return None
+    bruto = inf_nfse.get("Id") or inf_nfse.get("id") or ""
+    digitos = "".join(ch for ch in bruto if ch.isdigit())
+    # TSIdNFSe é exatamente "NFS" + 50 dígitos. Truncar em silêncio uma chave
+    # com tamanho errado produziria um DANFSe com chave inválida — pior do que
+    # falhar. Aqui só aceita o tamanho exato.
+    if len(digitos) == 50:
+        return digitos
+    return None
+
+
+def _txt_nac(el: Optional[Any], caminho: str) -> Optional[str]:
+    """Busca texto por caminho relativo, ignorando namespace."""
+    if el is None:
+        return None
+    partes = [p for p in caminho.split("/") if p]
+    atual = el
+    for parte in partes:
+        if atual is None:
+            return None
+        achado = atual.find(f"{{*}}{parte}")
+        if achado is None:
+            return None
+        atual = achado
+    if atual is None or atual.text is None:
+        return None
+    return atual.text.strip() or None
+
+
+def _doc_nac(el: Optional[Any]) -> Optional[str]:
+    """CNPJ ou CPF do elemento (aceita <CNPJ> e <CPF> diretos)."""
+    if el is None:
+        return None
+    cnpj = _txt_nac(el, "CNPJ")
+    if cnpj:
+        return cnpj
+    return _txt_nac(el, "CPF")
+
+
+def _descrever_cstat(cstat: Optional[str]) -> str:
+    """Traduz o cStat da NFS-e nacional (TStat do XSD)."""
+    mapa = {
+        "100": "NFS-e Gerada",
+        "102": "NFS-e de Decisão Judicial",
+        "103": "NFS-e Avulsa",
+        "107": "NFS-e MEI",
+    }
+    if not cstat:
+        return "-"
+    return mapa.get(str(cstat), f"Código {cstat}")
+
+
+def _descrever_ambger(ambger: Optional[str]) -> str:
+    """Traduz o ambGer (TSAmbGeradorNFSe do XSD)."""
+    mapa = {"1": "Prefeitura", "2": "Sistema Nacional da NFS-e"}
+    if not ambger:
+        return "Sistema Nacional da NFS-e"
+    return mapa.get(str(ambger), f"Ambiente {ambger}")
+
+
+def _extrair_dados_nfse_nacional(root: Any) -> Dict[str, Any]:
+    """
+    Extrai os campos do DANFSe a partir do XML da NFS-e nacional.
+
+    Levanta XmlNaoENacionalError se não houver infNFSe/Id — sem a chave o
+    documento não serve para nada fiscalmente.
+    """
+    inf = root if (root.tag or "").endswith("infNFSe") else root.find(".//{*}infNFSe")
+    if inf is None:
+        raise XmlNaoENacionalError(
+            "XML da NFS-e nacional sem o bloco infNFSe — não é possível "
+            "identificar a nota nem a chave de acesso."
+        )
+
+    chave = _id_nfse_para_chave(inf)
+    if not chave:
+        raise XmlNaoENacionalError(
+            "O XML nacional não tem o atributo Id em infNFSe com 50 dígitos "
+            "(formato esperado: NFS + 50 dígitos). Sem a chave de acesso o "
+            "DANFSe não pode ser gerado."
+        )
+
+    dps = inf.find(".//{*}DPS")
+    inf_dps = dps.find(".//{*}infDPS") if dps is not None else None
+    emit = inf.find(".//{*}emit")
+    toma = inf_dps.find(".//{*}toma") if inf_dps is not None else None
+    prest = inf_dps.find(".//{*}prest") if inf_dps is not None else None
+    serv = inf_dps.find(".//{*}serv") if inf_dps is not None else None
+    cserv = serv.find(".//{*}cServ") if serv is not None else None
+    val_nfse = inf.find(".//{*}valores")
+    val_dps = inf_dps.find(".//{*}valores") if inf_dps is not None else None
+    ibs_nfse = inf.find(".//{*}IBSCBS")
+    ibs_dps = inf_dps.find(".//{*}IBSCBS") if inf_dps is not None else None
+    tot_cibs = ibs_nfse.find(".//{*}totCIBS") if ibs_nfse is not None else None
+
+    # CST/cClassTrib ficam em IBSCBS/valores/trib/gIBSCBS (dentro da DPS)
+    g_ibs = None
+    if ibs_dps is not None:
+        g_ibs = ibs_dps.find(".//{*}gIBSCBS")
+
+    cstat = _txt_nac(inf, "cStat")
+
+    dados: Dict[str, Any] = {
+        "chave_acesso": chave,
+        "numero_nfse": _txt_nac(inf, "nNFSe"),
+        "codigo_verificacao": _txt_nac(inf, "nDFSe"),
+        "dh_proc": _txt_nac(inf, "dhProc"),
+        "competencia": _txt_nac(inf_dps, "dCompet") if inf_dps is not None else None,
+        "numero_dps": _txt_nac(inf_dps, "nDPS") if inf_dps is not None else None,
+        "serie_dps": _txt_nac(inf_dps, "serie") if inf_dps is not None else None,
+        "dh_emi_dps": _txt_nac(inf_dps, "dhEmi") if inf_dps is not None else None,
+        "tp_emit": "Prestador" if (_txt_nac(inf_dps, "tpEmit") == "1") else "Tomador/Intermediário",
+        # TStat (tiposSimples_v1.01.xsd): 100=NFS-e Gerada, 102=Decisão
+        # Judicial, 103=Avulsa, 107=MEI. TODOS são nota válida — nenhum é
+        # cancelamento. O cancelamento da NFS-e nacional é EVENTO (101101),
+        # não um cStat. Tratar "diferente de 1" como cancelada marcava toda
+        # nota boa como CANCELADA no DANFSe.
+        # Sempre "1" (normal): o cancelamento é evento 101101 e não aparece
+        # neste XML. O código real vai em x_cstat, para o PDF mostrar.
+        "c_stat": "1",
+        "x_cstat": _descrever_cstat(cstat),
+        "fin_nfse": _txt_nac(ibs_dps, "finNFSe") if ibs_dps is not None else None,
+        "tp_amb": None,   # informado por parâmetro (o XML não traz de forma confiável)
+        # TSAmbGeradorNFSe: 1=Prefeitura, 2=Sistema Nacional da NFS-e
+        "amb_ger": _descrever_ambger(_txt_nac(inf, "ambGer")),
+        "x_loc_emi": _txt_nac(inf, "xLocEmi"),
+    }
+
+    # ---- Prestador: `emit` tem os dados oficiais da nota (com IM e xNome);
+    # quando ausente, cai para `prest` da DPS (que em tpEmit=1 vem sem nome).
+    dados.update({
+        "prest_cnpj": _doc_nac(emit) or _doc_nac(prest),
+        "prest_im": _txt_nac(emit, "IM") or _txt_nac(prest, "IM"),
+        "prest_fone": _txt_nac(emit, "fone") or _txt_nac(prest, "fone"),
+        "prest_nome": _txt_nac(emit, "xNome") or _txt_nac(prest, "xNome"),
+        "prest_email": _txt_nac(emit, "email") or _txt_nac(prest, "email"),
+        "prest_simples": _txt_nac(prest, "regTrib/opSimpNac") if prest is not None else None,
+    })
+
+    # ---- Tomador
+    dados.update({
+        "toma_cnpj": _doc_nac(toma),
+        "toma_nome": _txt_nac(toma, "xNome"),
+        "toma_fone": _txt_nac(toma, "fone"),
+        "toma_email": _txt_nac(toma, "email"),
+        # O XML nacional não separa "destinatário" do tomador
+        "dest_cnpj": None,
+        "dest_nome": None,
+    })
+
+    # ---- Serviço
+    dados.update({
+        "c_trib_nac": _txt_nac(cserv, "cTribNac") or _txt_nac(cserv, "cTribMun"),
+        "c_nbs": _txt_nac(cserv, "cNBS") or _txt_nac(inf, "xNBS"),
+        "x_desc_serv": _txt_nac(cserv, "xDescServ"),
+        "x_trib_nac": _txt_nac(inf, "xTribNac"),
+    })
+
+    # ---- ISSQN: na NFS-e nacional fica em infNFSe/valores
+    v_bc = _txt_nac(val_nfse, "vBC")
+    v_iss = _txt_nac(val_nfse, "vISSQN")
+    dados.update({
+        "trib_issqn": "1" if (v_iss and float(v_iss or 0) > 0) else None,
+        "v_bc_issqn": v_bc,
+        "aliq_issqn": _txt_nac(val_nfse, "pAliqAplic"),
+        "v_issqn": v_iss,
+    })
+
+    # ---- IBS/CBS
+    dados.update({
+        "cst_ibscbs": _txt_nac(g_ibs, "CST"),
+        "c_class_trib": _txt_nac(g_ibs, "cClassTrib"),
+        "v_ibs_tot": _txt_nac(tot_cibs, "vIBSTot"),
+        "v_cbs_tot": _txt_nac(tot_cibs, "vCBS"),
+    })
+
+    # ---- Totais
+    dados.update({
+        "v_serv": (_txt_nac(val_dps, "vServPrest/vServ")
+                   or _txt_nac(val_nfse, "vBC")),
+        "v_liq": _txt_nac(val_nfse, "vLiq"),
+        "v_tot_nf": _txt_nac(tot_cibs, "vTotNF") or _txt_nac(val_nfse, "vLiq"),
+        "x_inf_comp": _txt_nac(inf_dps, "serv/infoCompl/xInfComp") if inf_dps is not None else None,
+    })
+
+    return dados
+
+
+def extrair_dados_nfse_nacional(xml_content: Union[str, bytes]) -> Dict[str, Any]:
+    """
+    Extrai os dados do DANFSe a partir do XML da NFS-e, seja qual for o
+    emissor:
+
+      - XML da NFS-e NACIONAL (Sefin/ADN): <NFSe><infNFSe Id="NFS...">
+      - XML do GISS (CompNfse):            <CompNfse><ChaveNotaNacional>
+
+    Antes esta função só entendia o GISS e recusava a nota nacional com
+    "não possui ChaveNotaNacional" — mas no XML nacional a chave está no
+    atributo Id de infNFSe, não num elemento.
+    """
+    root = _root(xml_content)
+    if _eh_xml_nacional(root):
+        return _extrair_dados_nfse_nacional(root)
+    return _extrair_giss(xml_content)
+
+
