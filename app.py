@@ -49,7 +49,11 @@ from routes.classificacao_ibs_cbs_routes import classificacao_ibs_cbs_bp
 from routes.nfse_api_routes import nfse_api_bp
 from routes.admin_api_routes import admin_api_bp
 from routes.billing_shadow_routes import billing_shadow_bp
-from routes.commercial_public_routes import commercial_public_bp, public_checkout
+from routes.commercial_public_routes import (
+    commercial_public_bp,
+    mercadopago_webhook,
+    public_checkout,
+)
 from routes.catalogo_vendas_routes import catalogo_vendas_bp, catalogo_publico_bp
 from routes.orcamentos_routes import orcamentos_bp, portal_bp
 
@@ -73,6 +77,9 @@ from werkzeug.wrappers import Request as WerkzeugRequest
 WerkzeugRequest.max_form_memory_size = 50 * 1024 * 1024  # 50MB (padrão: 500KB)
 WerkzeugRequest.max_form_parts = 10000                    # 10.000 campos (padrão: 1000)
 app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024       # 50MB
+
+app.config['MAX_FORM_MEMORY_SIZE'] = 50 * 1024 * 1024
+app.config['MAX_FORM_PARTS'] = 10000
 
 # Configurações de sessão para compatibilidade com iOS/Safari
 _is_production = os.getenv('FLASK_ENV', 'production') == 'production'
@@ -99,6 +106,7 @@ csrf.exempt(llm_api_bp)
 csrf.exempt(nfse_api_bp)
 csrf.exempt(public_checkout)  # API pública server-to-server; não usa CSRF de formulário
 csrf.exempt(catalogo_publico_bp)  # Pedido criado por comprador sem sessão autenticada
+csrf.exempt(mercadopago_webhook)  # Webhook server-to-server do Mercado Pago (sem sessão/CSRF)
 
 @app.route('/api/csrf-token', methods=['GET'])
 @login_required

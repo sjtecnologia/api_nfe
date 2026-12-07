@@ -2034,10 +2034,7 @@ function adicionarItem(options = {}) {
                     <div class="form-group">
                         <label>CFOP *</label>
                         <select name="cfop_${itemCounter}" class="form-control js-select2-cfop" required onchange="atualizarItemJSON(${itemCounter})">
-                            <option value="">Selecione o CFOP...</option>
-                            {% for cfop in all_cfops %}
-                            <option value="{{ cfop.cfop }}">{{ cfop.cfop }} - {{ cfop.descricao }}</option>
-                            {% endfor %}
+                            <option value="">Digite para buscar CFOP...</option>
                         </select>
                     </div>
                 </div>
@@ -2250,9 +2247,6 @@ function adicionarItem(options = {}) {
                         <label>Classificação IBS/CBS</label>
                         <select name="classificacao_ibs_cbs_id_${itemCounter}" class="form-control js-select2-classificacao-ibs">
                             <option value="">Nenhuma (opcional)</option>
-                            {% for clf in classificacoes_ibs_cbs %}
-                            <option value="{{ clf.classificacao_id }}">{{ clf.codigo }} - {{ clf.descricao }}</option>
-                            {% endfor %}
                         </select>
                         <small class="form-text text-muted">
                             Selecione a classificação IBS/CBS para Reforma Tributária (CRT 3 - Lucro Real/Presumido)
@@ -2341,14 +2335,24 @@ function initSelect2ForItem(itemId) {
             carregarProduto(itemId);
         });
         
-        // CFOP
+        // CFOP — busca sob demanda (antes embutia ~350 opcoes por item no HTML)
         $(`select[name="cfop_${itemId}"]`).select2({
             width: '100%',
             allowClear: true,
             placeholder: 'Digite para buscar CFOP...',
+            minimumInputLength: 0,
+            ajax: {
+                url: '/admin/nfe/api/cfops',
+                dataType: 'json',
+                delay: 250,
+                data: function(params) { return { q: params.term || '' }; },
+                processResults: function(data) { return data; },
+                cache: true
+            },
             language: {
                 noResults: () => "Nenhum CFOP encontrado",
-                searching: () => "Pesquisando..."
+                searching: () => "Pesquisando...",
+                inputTooShort: () => "Digite para buscar"
             }
         });
         
@@ -3764,7 +3768,7 @@ function previewXML() {
     
     // Coletar dados do formulário
     const form = document.getElementById('nfeForm');
-    const formData = new FormData(form);
+    const formData = montarFormDataEnvio(form);
     formData.append('preview_only', 'true'); // Flag para indicar que é apenas preview
     const csrfToken = obterCsrfAtual();
     if (csrfToken) {
@@ -3926,7 +3930,7 @@ function escapeHtml(text) {
 }
 
 // Preenche classificação IBS/CBS padrão quando o campo estiver vazio
-function preencherClassificacaoIbsCbsPadrao() {
+async function preencherClassificacaoIbsCbsPadrao() {
     let preenchidos = 0;
     const selects = document.querySelectorAll('select[name^="classificacao_ibs_cbs_id_"]');
     const normalizarCodigoIbs = (valor) => {
@@ -3941,18 +3945,31 @@ function preencherClassificacaoIbsCbsPadrao() {
         return texto.split(' - ')[0] || texto;
     };
 
-    selects.forEach(select => {
-        if (!select) return;
-        if (select.value && String(select.value).trim() !== '') return;
+    for (const select of selects) {
+        if (!select) continue;
+        if (select.value && String(select.value).trim() !== '') continue;
 
         const container = select.closest('.item-ibs-cbs');
-        if (container && container.style.display === 'none') return;
+        if (container && container.style.display === 'none') continue;
 
-        const opcoesValidas = Array.from(select.options || []).filter(opt => {
+        // Com busca sob demanda o select nao tem opcoes no DOM: pega a lista da API
+        // uma unica vez (cache em window) e escolhe o codigo padrao.
+        let opcoesValidas = Array.from(select.options || []).filter(opt => {
             return opt.value && String(opt.value).trim() !== '';
         });
 
-        if (!opcoesValidas.length) return;
+        if (!opcoesValidas.length) {
+            const lista = await carregarClassificacoesIbsCbs();
+            if (!lista.length) continue;
+            const padrao = lista.find(c => normalizarCodigoIbs(c.codigo) === '1') || lista[0];
+            const texto = `${padrao.codigo} - ${padrao.descricao}`;
+            definirValorSelectAjax(select, padrao.id, texto);
+
+            const matchAjax = String(select.name).match(/_(\d+)$/);
+            if (matchAjax && matchAjax[1]) atualizarItemJSON(matchAjax[1]);
+            preenchidos += 1;
+            continue;
+        }
 
         // Prioriza código padrão equivalente a 00-00001 / 000001 / 001; senão usa a primeira opção válida
         const opcaoPadrao = opcoesValidas.find(opt => normalizarCodigoIbs(extrairCodigoDaOpcao(opt)) === '1') || opcoesValidas[0];
@@ -3968,15 +3985,85 @@ function preencherClassificacaoIbsCbsPadrao() {
             atualizarItemJSON(match[1]);
         }
         preenchidos += 1;
-    });
+    }
 
     if (preenchidos > 0) {
         console.log(`✅ IBS/CBS padrão aplicado em ${preenchidos} item(ns)`);
     }
 }
 
+// Cache da lista de classificacoes IBS/CBS (usada para o preenchimento padrao).
+let _classificacoesIbsCache = null;
+async function carregarClassificacoesIbsCbs() {
+    if (_classificacoesIbsCache) return _classificacoesIbsCache;
+    try {
+        const resp = await fetch('/admin/api/classificacoes-ibs-cbs', {
+            headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
+        });
+        if (!resp.ok) return [];
+        const data = await resp.json();
+        _classificacoesIbsCache = (data && data.data) ? data.data : [];
+    } catch (e) {
+        console.warn('Falha ao carregar classificacoes IBS/CBS:', e);
+        _classificacoesIbsCache = [];
+    }
+    return _classificacoesIbsCache;
+}
+
+// ==================== SELECTS COM BUSCA SOB DEMANDA ====================
+// CFOP e classificacao IBS/CBS vinham com TODAS as opcoes embutidas em cada item
+// (~38 KB de HTML por item; 98 itens = ~3,7 MB de pagina). Agora buscam via ajax.
+//
+// ARMADILHA: select2 com ajax nao tem <option> para o valor ja salvo. Sem tratar,
+// reabrir/restaurar um item mostra o campo vazio e o valor se perde na proxima
+// gravacao. Esta funcao injeta a opcao do valor atual antes de selecionar.
+function definirValorSelectAjax(select, valor, texto) {
+    if (!select || !valor) return false;
+    const v = String(valor).trim();
+    if (!v) return false;
+    const jaExiste = Array.from(select.options).some(o => String(o.value) === v);
+    if (!jaExiste) {
+        const opt = document.createElement('option');
+        opt.value = v;
+        opt.textContent = texto || v;
+        opt.selected = true;
+        opt.dataset.ajaxPreservado = '1';
+        select.appendChild(opt);
+    }
+    select.value = v;
+    if (typeof $ !== 'undefined' && $(select).hasClass('select2-hidden-accessible')) {
+        $(select).val(v).trigger('change');
+    } else {
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    return true;
+}
+
+// ==================== ENVIO DO FORMULARIO ====================
+// Monta o FormData enviado ao backend. Os 25 campos soltos de cada item
+// (ncm_1, cfop_1, quantidade_1, ...) sao OMITIDOS: o backend le os itens
+// exclusivamente de items[i][json]. Envia-los quadruplicava o corpo e
+// chegava a milhares de partes multipart, estourando os limites do
+// Werkzeug (500KB / 1000 partes) em notas com muitos itens.
+const CAMPOS_ITEM_RE = /^(quantidade|valor_unitario|valor_total|ncm|cfop|origem|csosn|cst_icms|cst_pis|cst_cofins|cst_ipi|aliquota_icms|aliquota_pis|aliquota_cofins|aliquota_ipi|bc_icms|valor_icms|reducao_base_icms|modalidade_bc_icms|motivo_desoneracao_icms|cbenef|produto|codigo_produto|unidade|classificacao_ibs_cbs_id)_\d+$/;
+
+function montarFormDataEnvio(form) {
+    const fd = new FormData();
+    form.querySelectorAll('input[name], select[name], textarea[name]').forEach(el => {
+        if (CAMPOS_ITEM_RE.test(el.name || '')) return;   // vai no JSON do item
+        if (el.type === 'file') return;
+        if ((el.type === 'checkbox' || el.type === 'radio') && !el.checked) return;
+        fd.append(el.name, el.value);
+    });
+    // itens[i][json] ficam fora do <form>? garantir que entrem
+    document.querySelectorAll('input[id^="item_json_"]').forEach(h => {
+        if (h.name && h.value) fd.set(h.name, h.value);
+    });
+    return fd;
+}
+
 // ==================== PREVIEW DANFE ====================
-function previewDANFE() {
+async function previewDANFE() {
     // Validar campos obrigatórios antes de gerar DANFE
     const errors = [];
     
@@ -4014,7 +4101,7 @@ function previewDANFE() {
     // Atualizar JSON de todos os itens antes de coletar dados
     console.log('[DANFE PREVIEW] Atualizando JSON dos itens...');
     normalizarSequenciaItens();
-    preencherClassificacaoIbsCbsPadrao();
+    await preencherClassificacaoIbsCbsPadrao();
     const itens = document.querySelectorAll('[id^="item-"]');
     itens.forEach(item => {
         const itemId = item.id.split('-')[1];
@@ -4029,14 +4116,14 @@ function previewDANFE() {
         return;
     }
     
-    const formData = new FormData(form);
+    const formData = montarFormDataEnvio(form);
     formData.append('preview_danfe', 'true'); // Flag para gerar DANFE preview
     const csrfToken = obterCsrfAtual();
     if (csrfToken) {
         formData.set('csrf_token', csrfToken);
     }
     
-    console.log('[DANFE PREVIEW] FormData coletado, enviando requisição...');
+    console.log('[DANFE PREVIEW] FormData coletado, enviando requisicao...');
     
     // Fazer requisição para gerar DANFE
     fetch('{{ url_for("nfe.emitir_nfe") }}', {
@@ -4444,7 +4531,7 @@ document.addEventListener('DOMContentLoaded', function() {
             return false;
         }, true);
         
-        form.addEventListener('submit', function(e) {
+        form.addEventListener('submit', async function(e) {
             console.log('🎯 SUBMIT INTERCEPTADO!', e);
 
             if (form.dataset.directNativeEmit === '1') {
@@ -4570,7 +4657,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 
                 // Atualizar JSON de todos os itens antes de submeter
                 normalizarSequenciaItens();
-                preencherClassificacaoIbsCbsPadrao();
+                await preencherClassificacaoIbsCbsPadrao();
                 const itens = document.querySelectorAll('[id^="item-"]');
                 itens.forEach(item => {
                     const itemId = item.id.split('-')[1];
@@ -4587,7 +4674,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 console.log('🚀 Criando FormData e enviando via fetch...');
                 
                 // Criar FormData com todos os dados do form
-                const formData = new FormData(form);
+                const formData = montarFormDataEnvio(form);
                 const csrfToken = obterCsrfAtual();
                 if (csrfToken) {
                     formData.set('csrf_token', csrfToken);
@@ -4919,19 +5006,10 @@ function adicionarItemComDados(itemData) {
             if (itemData.cfop) {
                 const campo = document.querySelector(`select[name="cfop_${itemId}"]`);
                 if (campo) {
-                    // Procurar option com esse CFOP
-                    for (let option of campo.options) {
-                        if (option.value === itemData.cfop) {
-                            option.selected = true;
-                            campo.value = itemData.cfop;
-                            // Atualizar Select2 se estiver inicializado
-                            if (typeof $ !== 'undefined' && $(campo).hasClass('select2-hidden-accessible')) {
-                                $(campo).val(itemData.cfop).trigger('change');
-                            }
-                            console.log('✅ CFOP selecionado:', itemData.cfop);
-                            break;
-                        }
-                    }
+                    // CFOP agora e ajax: injeta a opcao do valor salvo, senao ele se perde
+                    const cfopTexto = itemData.cfop_descricao || itemData.cfop;
+                    definirValorSelectAjax(campo, itemData.cfop, cfopTexto);
+                    console.log('✅ CFOP selecionado:', itemData.cfop);
                 }
             }
             if (itemData.origem !== undefined) {

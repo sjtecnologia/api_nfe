@@ -20,11 +20,25 @@ from utils.helpers import get_uf_ibge_code
 # Funções stub temporárias até implementação real com SEFAZ
 def enviar_nfce_sefaz(xml_assinado: str, emitente: Any, certificado: Any) -> Dict[str, Any]:
     """
-    Modo de teste - Simula autorização da SEFAZ
-    TODO: Implementar comunicação real com SEFAZ em produção
+    TRANSMISSÃO REAL COM A SEFAZ AINDA NÃO IMPLEMENTADA.
+
+    ATENÇÃO: até 02/12/2026 esta função devolvia {'sucesso': True} com um
+    protocolo inventado ('TEST' + random), sem falar com a SEFAZ. O emitente
+    imprimia um cupom achando que tinha autorizado uma nota inexistente.
+    Isso foi removido: agora a função recusa explicitamente.
+
+    Para implementar de verdade, use services/sefaz_endpoints.urls_nfce(uf)
+    para o endpoint correto e o mesmo fluxo SOAP de
+    services/sefaz_service.py (que já assina e envia NF-e modelo 55).
     """
-    import random
-    from datetime import datetime
+    return {
+        'sucesso': False,
+        'status': 'NFCE_NAO_IMPLEMENTADA',
+        'erro': (
+            'A transmissão de NFC-e para a SEFAZ ainda não está implementada. '
+            'Nenhuma nota foi emitida. Utilize a NF-e (modelo 55).'
+        ),
+    }
     
     # Gerar número aleatório para teste
     numero = random.randint(1, 999999)
@@ -52,8 +66,15 @@ def enviar_nfce_sefaz(xml_assinado: str, emitente: Any, certificado: Any) -> Dic
     }
 
 def assinar_xml_nfce(xml: str, certificado: Any) -> str:
-    """Stub temporário - implementar assinatura digital"""
-    return xml  # Retorna XML sem assinatura (apenas para testes)
+    """Assinatura digital da NFC-e AINDA NÃO IMPLEMENTADA.
+
+    Antes devolvia o XML sem assinatura, o que produzia um documento
+    inválido que o sistema tratava como autorizado.
+    """
+    raise NotImplementedError(
+        'Assinatura digital da NFC-e não implementada. '
+        'Nenhuma nota foi emitida.'
+    )
 
 def consultar_nfce(chave_acesso: str, ambiente: str = 'homologacao') -> Dict[str, Any]:
     """Stub temporário - implementar consulta SEFAZ"""
@@ -81,6 +102,8 @@ def gerar_qrcode(chave_acesso: str, url_consulta: str = '') -> str:
     return resultado.get('base64', '')
 from utils.nfce_validators import validar_dados_nfce
 from utils.helpers import produto_to_dict_for_template
+
+from services.nfce_guard import bloqueio_emissao, emissao_real_habilitada
 
 nfce_bp = Blueprint('nfce', __name__, url_prefix='/admin/nfce')
 
@@ -133,6 +156,14 @@ def emitir_nfce():
                     # No POST sem cliente definido, usar o primeiro como fallback
                     emitente_cliente_id = accessible_clients[0]
         
+        # Avisa na tela (GET) que a emissão está desligada, sem esconder a página
+        if request.method == 'GET' and not emissao_real_habilitada():
+            flash(
+                'A emissão de NFC-e está desabilitada enquanto a integração '
+                'com a SEFAZ é concluída. Use a NF-e (modelo 55).',
+                'warning',
+            )
+
         # Buscar dados do emitente
         emitente_data = db.query(Cliente).filter_by(cliente_id=emitente_cliente_id).first()
         if not emitente_data:
@@ -140,6 +171,15 @@ def emitir_nfce():
             return redirect(url_for('home.home'))
         
         if request.method == 'POST':
+            # TRAVA: enquanto a transmissão e a assinatura não existirem de
+            # verdade, não gerar XML nem gravar registro — para não deixar
+            # no banco uma "nota" que nunca foi autorizada pela SEFAZ.
+            if not emissao_real_habilitada():
+                info = bloqueio_emissao()
+                flash(info['mensagem'], 'danger')
+                return redirect(url_for('nfce.emitir_nfce',
+                                        cliente_id=emitente_cliente_id))
+
             try:
                 # Capturar dados do formulário
                 dados_nfce = {
@@ -541,6 +581,10 @@ def download_xml_nfce(nfce_id: int):
 @permission_required('nfe.cancel')
 def cancelar_nfce_route(nfce_id: int):
     """Cancelar NFC-e"""
+    # TRAVA: cancelamento depende de falar com a SEFAZ; sem isso, não fingir.
+    if not emissao_real_habilitada():
+        return jsonify(bloqueio_emissao()), 503
+
     db = next(get_db())
     
     try:

@@ -157,6 +157,10 @@ def generate_danfe_nfelib(xml_content: Union[str, bytes], output_pdf_path: str, 
         
         # Garantir que xml_content é string
         xml_str = xml_content.decode('utf-8') if isinstance(xml_content, bytes) else xml_content
+
+        # Guarda o XML ORIGINAL (com IBS/CBS) para desenhar o bloco da
+        # Reforma Tributaria depois: a biblioteca apaga essas tags abaixo.
+        _xml_original_rtc = xml_str
         
         # ⚠️ CORREÇÃO: Remover tags IBS/CBS temporariamente para compatibilidade com nfelib
         # A biblioteca ainda não suporta essas tags da LC 214/2025
@@ -323,6 +327,19 @@ def generate_danfe_nfelib(xml_content: Union[str, bytes], output_pdf_path: str, 
                 
                 from brazilfiscalreport.danfe import Danfe as BFRDanfe
                 xml_bytes = xml_str.encode('utf-8') if isinstance(xml_str, str) else xml_str
+
+                _rtc_integrado = False
+                def _render_danfe(config=None):
+                    nonlocal _rtc_integrado
+                    try:
+                        from services.danfe_rtc_nt2026010 import render_with_fallback
+                    except Exception:
+                        logger.exception('Módulo RTC integrado indisponível')
+                        return bytes(BFRDanfe(xml=xml_bytes, config=config).output(dest="S"))
+                    pdf, _rtc_integrado = render_with_fallback(
+                        BFRDanfe, xml_bytes, _xml_original_rtc, logger, config
+                    )
+                    return pdf
                 
                 pdf_bytes = None
                 used_method = None
@@ -332,7 +349,7 @@ def generate_danfe_nfelib(xml_content: Union[str, bytes], output_pdf_path: str, 
                     try:
                         from brazilfiscalreport.danfe import DanfeConfig
                         config = DanfeConfig(logo=logo_path)
-                        pdf_bytes = bytes(BFRDanfe(xml=xml_bytes, config=config).output(dest="S"))
+                        pdf_bytes = _render_danfe(config)
                         used_method = "com logo"
                         print(f"[OK] PDF gerado com logo: {len(pdf_bytes)} bytes")
                     except Exception as e:
@@ -341,7 +358,7 @@ def generate_danfe_nfelib(xml_content: Union[str, bytes], output_pdf_path: str, 
                 
                 # Método 2: Sem logo
                 if not pdf_bytes:
-                    pdf_bytes = bytes(BFRDanfe(xml=xml_bytes).output(dest="S"))
+                    pdf_bytes = _render_danfe()
                     used_method = "sem logo"
                     print(f"[OK] PDF gerado sem logo: {len(pdf_bytes)} bytes")
                 
@@ -361,6 +378,31 @@ def generate_danfe_nfelib(xml_content: Union[str, bytes], output_pdf_path: str, 
                 if os.path.exists(output_pdf_path) and os.path.getsize(output_pdf_path) > 0:
                     logger.info(f"[OK] DANFE nfelib gerado com sucesso: {output_pdf_path}")
                     logger.info(f"[DATA] Tamanho do arquivo: {os.path.getsize(output_pdf_path)} bytes")
+
+                    # Reforma Tributaria (NT 2026.010): a brazilfiscalreport nao
+                    # imprime IBS/CBS/IS. Anexa a folha complementar com o
+                    # bloco de totais e o detalhamento por item.
+                    try:
+                        if not _rtc_integrado and ('<IBSCBS>' in _xml_original_rtc or '<IBSCBSTot>' in _xml_original_rtc):
+                            import re as _re_rtc
+                            from services.danfe_rtc import desenhar_complemento, mesclar_pdfs
+                            # nfe_id NAO existe neste escopo (esta funcao recebe apenas
+                            # xml, caminho, logo e fone). Extrai o numero da nota do XML.
+                            _m_rtc = _re_rtc.search(r'<nNF>(\d+)</nNF>', _xml_original_rtc)
+                            _num_rtc = _m_rtc.group(1) if _m_rtc else ''
+                            comp = output_pdf_path.replace('.pdf', '_rtc.pdf')
+                            if desenhar_complemento(_xml_original_rtc, output_pdf_path, comp, _num_rtc):
+                                merged = output_pdf_path.replace('.pdf', '_completo.pdf')
+                                if mesclar_pdfs(output_pdf_path, comp, merged):
+                                    os.replace(merged, output_pdf_path)
+                                    logger.info("[RTC] Folha complementar IBS/CBS/IS anexada ao DANFE")
+                                else:
+                                    logger.warning("[RTC] merge indisponivel; complemento em " + comp)
+                            else:
+                                logger.warning("[RTC] nao foi possivel desenhar o complemento")
+                    except Exception as e_rtc:
+                        logger.warning(f"[RTC] falha ao anexar complemento: {e_rtc}")
+
                     return True
                 else:
                     logger.error("[X] Arquivo PDF não foi criado corretamente")
