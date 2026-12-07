@@ -7,6 +7,12 @@ import tempfile
 from xml.sax.saxutils import escape
 from cryptography.hazmat.primitives.serialization import pkcs12, Encoding, PrivateFormat, NoEncryption
 
+from services.sefaz_endpoints import (
+    UFNaoSuportadaError,
+    normalizar_uf,
+    urls_nfe,
+)
+
 
 def _montar_mensagem_rejeicao_sefaz(codigo_status, motivo):
     codigo = str(codigo_status or '').strip()
@@ -82,13 +88,30 @@ class SefazService:
         'inutilizacao': 'https://nfe.fazenda.sp.gov.br/ws/nfeinutilizacao4.asmx'
     }
     
-    def __init__(self, ambiente='homologacao', cert_path=None, key_path=None, urls_override=None):
+    def __init__(self, ambiente='homologacao', cert_path=None, key_path=None,
+                 urls_override=None, uf=None):
         self.ambiente = ambiente
+        self.uf = normalizar_uf(uf) if uf else None
+
         # Permitir override de URLs para contingência SVC-AN/SVC-RS
         if urls_override:
             self.urls = urls_override
             self._modo_contingencia = True
+        elif self.uf:
+            # O autorizador da NF-e é o da UF DO EMITENTE, não o de SP.
+            # Antes daqui a URL de SP era fixa e toda nota de outro estado
+            # era enviada para o servidor errado (ver sefaz_endpoints.py).
+            ambiente_chave = 'homologacao' if ambiente == 'homologacao' else 'producao'
+            try:
+                self.urls = urls_nfe(self.uf, ambiente_chave)
+            except UFNaoSuportadaError as exc:
+                raise ValueError(
+                    f"Emitente de {self.uf} nao tem webservice de NF-e cadastrado. "
+                    f"Detalhe: {exc}"
+                ) from exc
+            self._modo_contingencia = False
         else:
+            # Sem UF informada: mantém SP (compatibilidade com chamadas antigas)
             self.urls = self.URLS_HOMOLOGACAO if ambiente == 'homologacao' else self.URLS_PRODUCAO
             self._modo_contingencia = False
         self.cert_path = cert_path
@@ -96,7 +119,8 @@ class SefazService:
         self.ca_bundle = _resolve_ca_bundle()
             
         modo_str = 'CONTINGÊNCIA' if self._modo_contingencia else 'NORMAL'
-        print(f"[?] SefazService inicializado - Ambiente: {ambiente} - Modo: {modo_str}")
+        print(f"[?] SefazService inicializado - Ambiente: {ambiente} - Modo: {modo_str}"
+              f" - UF emitente: {self.uf or 'SP (padrao)'}")
         print(f"[?] URL autorizacao: {self.urls.get('autorizacao', 'N/A')}")
         print(f"[?] CA Bundle: {self.ca_bundle}")
         if cert_path:

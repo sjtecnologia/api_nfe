@@ -1144,9 +1144,25 @@ class NFeService:
                     'ambiente_real': False
                 }
             
+            # UF do emitente: vem da chave de acesso (2 primeiros digitos =
+            # codigo IBGE da UF). Sem isso o SefazService cai no padrao SP e
+            # a nota de outro estado e enviada para o autorizador errado.
+            uf_emitente = None
+            try:
+                from services.sefaz_endpoints import uf_da_chave
+                uf_emitente = uf_da_chave(chave_acesso)
+            except Exception as exc:  # nunca derruba o envio por causa disso
+                logger.warning(f"nao consegui resolver a UF da chave: {exc}")
+
+            if uf_emitente:
+                logger.debug(f"UF do emitente pela chave de acesso: {uf_emitente}")
+            else:
+                logger.warning("UF nao resolvida pela chave de acesso; usando o padrao SP")
+
             # Inicializar serviço SEFAZ com certificado
             try:
-                sefaz = SefazService(ambiente=ambiente, cert_path=cert_path, key_path=key_path)
+                sefaz = SefazService(ambiente=ambiente, cert_path=cert_path,
+                                     key_path=key_path, uf=uf_emitente)
             except Exception as e:
                 logger.error(f"ERRO: Erro ao inicializar SefazService: {e}")
                 # NÃO USA SIMULAÇÃO - retorna erro real

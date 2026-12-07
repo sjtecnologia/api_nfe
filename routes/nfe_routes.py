@@ -1433,14 +1433,9 @@ def emitir_nfe():
         # PRODUTOS: carregados via AJAX (/nfe/api/produtos) — sem query aqui
         produtos_data = []
         
-        # CFOPs
-        try:
-            all_cfops = db.query(Cfop).order_by(Cfop.cfop).all()
-            cfops_data = [{'cfop': c.cfop, 'descricao': c.descricao} for c in all_cfops]
-            logger.debug(f" CFOPs carregados: {len(cfops_data)} registros")
-        except Exception as e:
-            logger.error(f"AVISO: Erro ao carregar CFOPs: {e}")
-            cfops_data = []
+        # CFOPs: NAO carregar aqui. O template busca sob demanda em /admin/nfe/api/cfops.
+        # Embutir a lista custava banco e memoria a cada abertura e ~27 KB de HTML por item.
+        cfops_data = []
 
         # NCMs
         try:
@@ -1484,20 +1479,10 @@ def emitir_nfe():
             logger.error(f"AVISO: Erro ao carregar CSOSNs: {e}")
             csosns_data = []
         
-        # BUSCAR CLASSIFICAÇÕES IBS/CBS
+        # CLASSIFICACOES IBS/CBS: NAO carregar aqui. O template busca em
+        # /admin/api/classificacoes-ibs-cbs (com cache no navegador).
         try:
-            from database.models import ClassificacaoIBSCBS
-            all_classificacoes = db.query(ClassificacaoIBSCBS).filter_by(ativo=True).all()
             classificacoes_ibs_cbs = []
-            for clf in all_classificacoes:
-                classificacoes_ibs_cbs.append({
-                    'classificacao_id': clf.classificacao_id,
-                    'codigo': clf.codigo,
-                    'descricao': clf.descricao,
-                    'aliquota_ibs_uf': float(clf.aliquota_ibs_uf),
-                    'aliquota_ibs_mun': float(clf.aliquota_ibs_mun),
-                    'aliquota_cbs': float(clf.aliquota_cbs)
-                })
             
             logger.debug(f" Classificações IBS/CBS carregadas: {len(classificacoes_ibs_cbs)} registros")
             
@@ -2618,24 +2603,8 @@ def edit(nfe_id):
                 logger.debug(f" Dados auxiliares carregados: {len(clientes)} clientes, {len(cfops)} CFOPs, {len(ncms)} NCMs, {len(produtos)} produtos")
                 logger.debug(f" Destinatários/Tomadores: {len(destinatarios)}, CSOSNs: {len(csosns)}, Regime: {regime_tributario_nome}")
                 
-                # BUSCAR CLASSIFICAÇÕES IBS/CBS
+                # CLASSIFICACOES IBS/CBS: NAO carregar aqui (o template busca sob demanda).
                 classificacoes_ibs_cbs = []
-                try:
-                    from database.models import ClassificacaoIBSCBS
-                    clf_query = text("SELECT classificacao_id, codigo, descricao, aliquota_ibs_uf, aliquota_ibs_mun, aliquota_cbs FROM classificacoes_ibs_cbs WHERE ativo = true")
-                    clf_results = db.execute(clf_query).fetchall()
-                    for clf_row in clf_results:
-                        classificacoes_ibs_cbs.append({
-                            'classificacao_id': clf_row[0],
-                            'codigo': clf_row[1],
-                            'descricao': clf_row[2],
-                            'aliquota_ibs_uf': float(clf_row[3]),
-                            'aliquota_ibs_mun': float(clf_row[4]),
-                            'aliquota_cbs': float(clf_row[5])
-                        })
-                    logger.debug(f" Classificações IBS/CBS carregadas: {len(classificacoes_ibs_cbs)} registros")
-                except Exception as e:
-                    logger.error(f"AVISO: Erro ao buscar Classificações IBS/CBS: {e}")
                 
                 # USAR O MESMO TEMPLATE DE EMISSÃO MAS EM MODO EDIÇÃO
                 return render_template('admin/nfes/emitir.html',

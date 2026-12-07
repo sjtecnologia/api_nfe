@@ -15,6 +15,14 @@ from payments.mercadopago_provider import ShadowPaymentProvider, build_payment_p
 from services.payment_plan_mapping import PaymentPlanMappingService
 
 
+# Provedores que exigem card_token do Mercado Pago (teste e produção).
+_MP_PROVIDERS = ("mercadopago", "mercadopago_prod")
+
+
+def _is_mercadopago(provider) -> bool:
+    return getattr(provider, "name", "") in _MP_PROVIDERS
+
+
 class CommercialCheckoutService:
     def __init__(self, db, provider=None):
         self.db = db
@@ -23,12 +31,21 @@ class CommercialCheckoutService:
         else:
             payment_provider = os.getenv("PAYMENT_PROVIDER", "shadow").lower()
             environment = os.getenv("MERCADOPAGO_ENVIRONMENT")
-            if payment_provider == "shadow":
+            if payment_provider == "mercadopago_prod":
+                # Cobrança real. Import local para não carregar em ambientes
+                # que nunca cobram (dev, testes, shadow).
+                from payments.mercadopago_production import (
+                    build_production_payment_provider,
+                )
+
+                self.provider = build_production_payment_provider()
+            elif payment_provider == "shadow":
                 self.provider = ShadowPaymentProvider()
             elif environment == "TEST":
                 self.provider = build_payment_provider()
             else:
                 self.provider = ShadowPaymentProvider()
+
 
     def create_checkout(self, *, plan_code: str, email: str, company_name: str, contract_version: str, contract_accepted: bool, idempotency_key: str, card_token_id: str | None = None, payer_email: str | None = None):
         if not contract_accepted:
@@ -40,16 +57,17 @@ class CommercialCheckoutService:
             raise ValueError("PLAN_VERSION_NOT_AVAILABLE")
         if plan_code == "LEGACY_60_V1":
             raise ValueError("PLAN_CLOSED_TO_NEW_SUBSCRIPTIONS")
-        if self.provider.name == "mercadopago" and not isinstance(card_token_id, str):
+        if _is_mercadopago(self.provider) and not isinstance(card_token_id, str):
             raise ValueError("CARD_TOKEN_REQUIRED")
-        if self.provider.name == "mercadopago" and not card_token_id.strip():
+        if _is_mercadopago(self.provider) and not card_token_id.strip():
             raise ValueError("CARD_TOKEN_REQUIRED")
         existing = self.db.query(BillingCheckoutAttempt).filter_by(idempotency_key=idempotency_key).first()
         if existing:
             return self._checkout_response(existing)
         provider_plan_id = None
-        if self.provider.name == "mercadopago":
-            mapping = PaymentPlanMappingService(self.db).resolve(plan_code=plan_code, environment="TEST")
+        if _is_mercadopago(self.provider):
+            mapping_env = "PRODUCTION" if self.provider.name == "mercadopago_prod" else "TEST"
+            mapping = PaymentPlanMappingService(self.db).resolve(plan_code=plan_code, environment=mapping_env)
             provider_plan_id = mapping.provider_plan_id
         normalized_email = re.sub(r"\s+", "", email or "").lower()
         if not normalized_email or "@" not in normalized_email or not company_name.strip():
@@ -127,8 +145,8 @@ class CommercialCheckoutService:
         attempt = self.db.query(BillingCheckoutAttempt).filter_by(checkout_attempt_id=event.get("checkout_attempt_id")).first()
         if attempt is None:
             raise ValueError("CHECKOUT_ATTEMPT_NOT_FOUND")
-        if self.provider.name == "mercadopago":
-            if event.get("environment") != "TEST" or event.get("plan_code") is None:
+        if _is_mercadopago(self.provider):
+            if event.get("environment") not in ("TEST", "PRODUCTION") or event.get("plan_code") is None:
                 raise ValueError("PAYMENT_MAPPING_MISMATCH")
             try:
                 PaymentPlanMappingService(self.db).validate_webhook_mapping(

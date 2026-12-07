@@ -35,11 +35,18 @@ def mercadopago_test_checkout_page():
     CardToken efêmero no POST de checkout, nunca PAN, CVV ou validade.
     """
     checkout_enabled = os.getenv("FEATURE_NEW_BILLING_CHECKOUT_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
-    public_key = os.getenv("MERCADOPAGO_TEST_PUBLIC_KEY")
+    provider_mode = os.getenv("PAYMENT_PROVIDER", "shadow").lower()
+    # Em produção a página usa a chave pública de produção; em TEST, a de teste.
+    if provider_mode == "mercadopago_prod":
+        public_key = os.getenv("MERCADOPAGO_PROD_PUBLIC_KEY")
+        ambiente_ok = os.getenv("MERCADOPAGO_PROD_ENVIRONMENT", "").strip().upper() == "PRODUCTION"
+    else:
+        public_key = os.getenv("MERCADOPAGO_TEST_PUBLIC_KEY")
+        ambiente_ok = os.getenv("MERCADOPAGO_ENVIRONMENT") == "TEST"
     if (
         not checkout_enabled
-        or os.getenv("PAYMENT_PROVIDER", "shadow").lower() != "mercadopago"
-        or os.getenv("MERCADOPAGO_ENVIRONMENT") != "TEST"
+        or provider_mode not in {"mercadopago", "mercadopago_prod"}
+        or not ambiente_ok
         or not public_key
     ):
         abort(503)
@@ -70,7 +77,7 @@ def public_checkout():
     provider_mode = os.getenv("PAYMENT_PROVIDER", "shadow").lower()
     if not checkout_enabled:
         return jsonify({"success": False, "code": "COMMERCIAL_CHECKOUT_DISABLED"}), 503
-    if provider_mode not in {"shadow", "mercadopago"}:
+    if provider_mode not in {"shadow", "mercadopago", "mercadopago_prod"}:
         return jsonify({"success": False, "code": "COMMERCIAL_CHECKOUT_DISABLED"}), 503
     limiter = _limiter()
     if limiter:
@@ -215,7 +222,7 @@ def mercadopago_webhook():
     checkout_enabled = os.getenv("FEATURE_NEW_BILLING_CHECKOUT_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
     if not checkout_enabled:
         return jsonify({"success": False, "code": "PAYMENT_WEBHOOK_DISABLED"}), 503
-    if os.getenv("PAYMENT_PROVIDER", "shadow").lower() not in {"shadow", "mercadopago"}:
+    if os.getenv("PAYMENT_PROVIDER", "shadow").lower() not in {"shadow", "mercadopago", "mercadopago_prod"}:
         return jsonify({"success": False, "code": "PAYMENT_WEBHOOK_DISABLED"}), 503
     raw_body = request.get_data(cache=True)
     is_mercadopago = os.getenv("PAYMENT_PROVIDER", "shadow").lower() == "mercadopago"
